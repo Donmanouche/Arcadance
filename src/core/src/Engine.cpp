@@ -907,8 +907,8 @@ Engine::Sounding Engine::soundingFor(const TriggerBinding& binding, int channel)
     s.type = binding.type;
     s.channel = static_cast<std::uint8_t>(channel);
     s.velocity = binding.velocity;
-    if (binding.type == ActionType::Note) {
-        s.notes.notes[0] = binding.number;
+    if (binding.type == ActionType::Note) {  // a random one drawn now
+        s.notes.notes[0] = binding.random ? static_cast<std::uint8_t>(drawRandomNote(binding, channel)) : binding.number;
         s.notes.count = 1;
     } else if (binding.type == ActionType::Chord) {
         // Voice leading: the inversion nearest to the chord played before on this channel.
@@ -941,6 +941,48 @@ Engine::Sounding Engine::soundingFor(const TriggerBinding& binding, int channel)
             s.delayMs[i] = static_cast<std::uint16_t>(std::clamp(
                 randomBetween(humanize_.delayMinMs, humanize_.delayMaxMs), 0, Humanize::kMaxDelayMs));
     return s;
+}
+
+int Engine::drawRandomNote(const TriggerBinding& binding, int channel) {
+    // The degrees: of the tonality, else of the major scale from `number`.
+    std::vector<int> scale;
+    int root = binding.number % 12;
+    if (key_) {
+        scale = scalePitchClasses(*key_);
+    } else {
+        for (int step : {0, 2, 4, 5, 7, 9, 11})
+            scale.push_back((root + step) % 12);
+    }
+    // From the note set up, over its octaves: each pitch of a degree ticked.
+    std::vector<int> pool, weights;
+    const int from = binding.number, to = std::min(127, from + 12 * std::clamp<int>(binding.randomSpan, 1, 4) - 1);
+    for (int note = from; note <= to; ++note)
+        for (int d = 0; d < static_cast<int>(scale.size()) && d < 7; ++d)
+            if (((binding.randomDegrees >> d) & 1u) && note % 12 == scale[static_cast<std::size_t>(d)]) {
+                pool.push_back(note);
+                weights.push_back(binding.randomWeighted && (d == 0 || d == 4) ? 2 : 1);
+            }
+    const auto c = static_cast<std::size_t>(channel);
+    if (pool.empty())
+        return binding.number;
+    if (binding.randomNoRepeat && pool.size() > 1)
+        for (std::size_t k = 0; k < pool.size(); ++k)
+            if (pool[k] == lastRandom_[c])
+                weights[k] = 0;
+    int total = 0;
+    for (int w : weights)
+        total += w;
+    int pick = randomBetween(1, std::max(total, 1));
+    int note = pool.front();
+    for (std::size_t k = 0; k < pool.size(); ++k) {
+        pick -= weights[k];
+        if (pick <= 0 && weights[k] > 0) {
+            note = pool[k];
+            break;
+        }
+    }
+    lastRandom_[c] = note;
+    return note;
 }
 
 void Engine::start(const Sounding& s) {
@@ -1837,11 +1879,33 @@ void Engine::playMovementLoop(std::size_t index, LoopPlayback playback, const do
     auto value = [](std::uint16_t v) { return static_cast<float>(v) / 65534.0f; };
 
     int i = static_cast<int>(std::floor(loop.phase));
-    // In steps: each holds the value where it starts on the loop's beat grid.
+    const int qi = quantizedSample(index, loop.phase);
+    const bool quantized = qi != i || preset_->forChannel(channelOfLoop(index)).loops[static_cast<std::size_t>(sourceOfTrack(trackOfLoop(index)))].quantize;
+    // In steps: each holds the value where it starts on the loop's beat grid, or its mean, or its highest.
     if (const int stepSamples = stepLength(index); stepSamples > 0) {
-        const int k = i / stepSamples * stepSamples;
-        if (at(loop.x, k) != kLifted)
-            send(value(at(loop.x, k)));
+        const int k = (qi >= 0 ? qi : qi - stepSamples + 1) / stepSamples * stepSamples;
+        const LoopBinding& lb = preset_->forChannel(channelOfLoop(index)).loops[static_cast<std::size_t>(sourceOfTrack(trackOfLoop(index)))];
+        const StepValue mode = lb.steps[static_cast<std::size_t>(axisOfTrack(trackOfLoop(index)))].value;
+        if (mode == StepValue::Start) {
+            if (at(loop.x, k) != kLifted)
+                send(value(at(loop.x, k)));
+        } else {
+            float sum = 0, peak = 0;
+            int on = 0;
+            for (int j = 0; j < std::min(stepSamples, length); ++j) {
+                const auto v = at(loop.x, k + j);
+                if (v == kLifted)
+                    continue;
+                sum += value(v);
+                peak = std::max(peak, value(v));
+                ++on;
+            }
+            if (on > 0)
+                send(mode == StepValue::Mean ? sum / static_cast<float>(on) : peak);
+        }
+    } else if (quantized) {  // the sample the quantized change came from, held
+        if (at(loop.x, qi) != kLifted)
+            send(value(at(loop.x, qi)));
     } else if (step <= 1.0) {
         // Between samples i and i + 1 in the loop's own order.
         const float f = static_cast<float>(loop.phase - i);
@@ -2018,10 +2082,34 @@ int Engine::stepLength(std::size_t index) const {
     const StepGrid& grid = lb.steps[static_cast<std::size_t>(axisOfTrack(track))];
     if (!grid.on)
         return 0;
-    const double beats = kStepBeats[static_cast<std::size_t>(std::clamp(grid.step, 0, kStepChoices - 1))];
+    return gridLength(index, grid.step);
+}
+
+int Engine::gridLength(std::size_t index, int choice) const {
+    const Loop& loop = loops_[index];
+    const double beats = kStepBeats[static_cast<std::size_t>(std::clamp(choice, 0, kStepChoices - 1))];
     const double stepBeats = beats > 0 ? beats : static_cast<double>(beatsPerBar_);
     const double perBeat = loop.syncBeats > 0 ? loop.length / loop.syncBeats : kLoopRateHz * 60.0 / std::max(clock_.tempo, 1.0);
     return std::max(1, static_cast<int>(std::lround(stepBeats * perBeat)));
+}
+
+// A change recorded at T plays at T + s (Q(T) - T), Q(T) its nearest grid
+// line: played back, the sample at `phase` is the one that change came from
+// (inside the band each line gathers, time runs 1 / (1 - s) faster; between
+// bands, the value holds).
+int Engine::quantizedSample(std::size_t index, double phase) const {
+    const LoopBinding& lb = preset_->forChannel(channelOfLoop(index)).loops[static_cast<std::size_t>(sourceOfTrack(trackOfLoop(index)))];
+    if (!lb.quantize)
+        return static_cast<int>(std::floor(phase));
+    const double g = gridLength(index, lb.quantizeGrid), half = g / 2.0;
+    const double s = std::clamp(lb.quantizeStrength, 50, 100) / 100.0;
+    const double q = std::round(phase / g) * g, d = phase - q;
+    double t = 0;
+    if (s < 1.0 && std::abs(d) <= (1.0 - s) * half)
+        t = q + d / (1.0 - s);
+    else
+        t = d >= 0 ? q + half - 1e-3 : q - half;
+    return static_cast<int>(std::floor(t));
 }
 
 int Engine::loopStepSamples(int channel, int source, int axis) const {

@@ -488,7 +488,6 @@ private:
     bool escapeTaken_ = false;
     int sessionFirst_ = 0;  // the first channel the session screen shows (0 or 8)
     int sessionChannelSeen_ = -1;
-    int newNoteLength_ = 0;  // samples: the length of a note added in the editor (0: the last one played's)
     std::optional<midipad::LoopNoteRef> laneHot_;  // the note whose stem the lane has under the mouse
     std::vector<midipad::LoopNoteRef> selection_;  // in the active channel's note loop
     int selectionChannel_ = -1;

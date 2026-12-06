@@ -117,7 +117,15 @@ float badge(ImDrawList* dl, ImFont* f, float size, float x, float y, float h, co
 std::string compact(const TriggerBinding& b, bool flats) {
     switch (b.type) {
     case ActionType::None: return "-";
-    case ActionType::Note: return noteName(b.number, flats);
+    case ActionType::Note: {  // random: "F3 ~1·3·5·7"
+        if (!b.random)
+            return noteName(b.number, flats);
+        std::string degrees;
+        for (int d = 0; d < 7; ++d)
+            if ((b.randomDegrees >> d) & 1u)
+                degrees += (degrees.empty() ? "" : "\xC2\xB7") + std::to_string(d + 1);
+        return noteName(b.number, flats) + " ~" + degrees;
+    }
     case ActionType::ControlChange: return "CC " + std::to_string(b.number);
     case ActionType::Chord: {
         if (!b.chordName.empty())
@@ -2368,7 +2376,6 @@ void PerformanceView::drawPianoRoll(const Mapping& m, const LiveState& live, flo
         } else {
             if (!selected(n))
                 selection_ = {{n.start, n.note}};
-            newNoteLength_ = n.end - n.start;  // the length the next note added takes
             NoteDrag d;
             for (int i = 0; i < live.noteLoopCount; ++i)
                 if (selected(noteAt(i)))
@@ -2379,24 +2386,24 @@ void PerformanceView::drawPianoRoll(const Mapping& m, const LiveState& live, flo
         }
     } else if (pressed && ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left)) {
         // A double-click on an empty place: a note there, on the scale's row nearest, as long as
-        // the last note added, picked or stretched (else the last one played), on the grid.
+        // the loop's notes usually are (their median length, on the grid; a step without any),
+        // ending at the latest where the next note starts.
         bandFrom_.reset();
         const double step = gridStep;
-        int length = newNoteLength_;
-        if (length <= 0) {
-            const int at = static_cast<int>(st.position);
-            int best = -1;
-            for (int i = 0; i < live.noteLoopCount; ++i) {  // the one started last before the playhead (else last of all)
-                const NoteInterval& o = noteAt(i);
-                const int key = o.start <= at ? o.start + st.length : o.start;
-                if (best < 0 || key > (noteAt(best).start <= at ? noteAt(best).start + st.length : noteAt(best).start))
-                    best = i;
-            }
-            if (best >= 0)
-                length = noteAt(best).end - noteAt(best).start;
+        std::vector<int> lengths;
+        for (int i = 0; i < live.noteLoopCount; ++i)
+            if (const int l = noteAt(i).end - noteAt(i).start; l > 0)
+                lengths.push_back(l);
+        double steps = 1.0;
+        if (!lengths.empty()) {
+            std::nth_element(lengths.begin(), lengths.begin() + static_cast<std::ptrdiff_t>(lengths.size() / 2), lengths.end());
+            steps = std::max(1.0, std::round(lengths[lengths.size() / 2] / step));
         }
-        const double steps = length > 0 ? std::max(1.0, std::round(length / step)) : 1.0;
         const int start = static_cast<int>(std::lround(std::floor(std::max(sampleAt, 0.0f) / step) * step));
+        int nextStart = st.length - 1;  // the next note after it, whatever its pitch
+        for (int i = 0; i < live.noteLoopCount; ++i)
+            if (noteAt(i).start > start)
+                nextStart = std::min(nextStart, static_cast<int>(noteAt(i).start));
         int note = std::clamp(static_cast<int>(std::floor(low + (ay1 - mouse.y) / rowH)), 0, 127);
         if (byDegrees)
             for (int d = 0; d < 7; ++d) {
@@ -2412,8 +2419,7 @@ void PerformanceView::drawPianoRoll(const Mapping& m, const LiveState& live, flo
         if (start < st.length - 1) {
             NoteInterval n;
             n.start = start;
-            n.end = std::min(static_cast<int>(std::lround(start + step * steps)), st.length - 1);
-            newNoteLength_ = static_cast<int>(std::lround(step * steps));
+            n.end = std::max(std::min(static_cast<int>(std::lround(start + step * steps)), nextStart), start + 1);
             n.note = static_cast<std::uint8_t>(note);
             n.velocity = 100;
             NoteEdit edit;
@@ -2464,10 +2470,72 @@ void PerformanceView::drawPianoRoll(const Mapping& m, const LiveState& live, flo
         selection_.clear();
         escapeTaken_ = true;
     }
+    // The keyboard: Ctrl+A selects every note; on the selection, the arrows move it a grid step
+    // or a row (a degree on the scale), Shift + left / right shortens or lengthens it a grid step,
+    // Ctrl+D duplicates it right after itself.
+    if (keysFree && !drag_ && editing_) {
+        const ImGuiIO& kio = ImGui::GetIO();
+        const bool ctrl = kio.KeyCtrl, shift = kio.KeyShift;
+        auto pressedKey = [&](ImGuiKey k) { return ImGui::IsKeyPressed(k, true); };
+        if (ctrl && ImGui::IsKeyPressed(ImGuiKey_A, false)) {
+            selection_.clear();
+            for (int i = 0; i < live.noteLoopCount; ++i)
+                selection_.push_back({noteAt(i).start, noteAt(i).note});
+        }
+        const int stepSamples = std::max(1, static_cast<int>(std::lround(gridStep)));
+        if (!selection_.empty() && !ctrl) {
+            const int dx = pressedKey(ImGuiKey_RightArrow) ? 1 : pressedKey(ImGuiKey_LeftArrow) ? -1 : 0;
+            const int dy = shift ? 0 : pressedKey(ImGuiKey_UpArrow) ? 1 : pressedKey(ImGuiKey_DownArrow) ? -1 : 0;
+            if (shift && dx != 0) {  // lengths
+                NoteEdit edit;
+                edit.notes = selection_;
+                edit.samples = dx * stepSamples;
+                edit.resize = true;
+                noteEdit_ = std::move(edit);
+                lastNoteEdit_ = time_;
+            } else if (dx != 0 || dy != 0) {  // a step in time, or a row
+                NoteEdit edit;
+                edit.notes = selection_;
+                edit.samples = dx * stepSamples;
+                edit.semitones = dy;
+                edit.byDegrees = byDegrees;
+                for (LoopNoteRef& r : selection_) {
+                    r.start += edit.samples;
+                    r.note = static_cast<std::uint8_t>(byDegrees ? Engine::transposedIn(key_, r.note, dy) : std::clamp(r.note + dy, 0, 127));
+                }
+                noteEdit_ = std::move(edit);
+                lastNoteEdit_ = time_;
+            }
+        }
+        if (!selection_.empty() && ctrl && ImGui::IsKeyPressed(ImGuiKey_D, false)) {  // a copy right after, on the grid
+            int first = st.length, last = 0;
+            std::vector<NoteInterval> picked;
+            for (int i = 0; i < live.noteLoopCount; ++i)
+                if (selected(noteAt(i))) {
+                    picked.push_back(noteAt(i));
+                    first = std::min(first, static_cast<int>(noteAt(i).start));
+                    last = std::max(last, static_cast<int>(noteAt(i).end));
+                }
+            const int offset = static_cast<int>(std::lround(std::ceil((last - first) / gridStep - 1e-6) * gridStep));
+            NoteEdit edit;
+            std::vector<LoopNoteRef> copies;
+            for (NoteInterval n : picked) {
+                n.start += offset;
+                n.end += offset;
+                if (n.start >= st.length - 1)
+                    continue;  // past the loop's end
+                n.end = std::min(static_cast<int>(n.end), st.length - 1);
+                edit.added.push_back(n);
+                copies.push_back({n.start, n.note});
+            }
+            if (offset > 0 && !edit.added.empty()) {
+                noteEdit_ = std::move(edit);
+                lastNoteEdit_ = time_;
+                selection_ = std::move(copies);
+            }
+        }
+    }
     if (drag_ && drag_->resize && !ImGui::IsMouseDown(ImGuiMouseButton_Left)) {
-        for (const NoteInterval& n : drag_->notes)  // the grabbed one's new length: the next note added's
-            if (n.end == drag_->grabEnd)
-                newNoteLength_ = std::max(static_cast<int>(n.end) + drag_->samples - static_cast<int>(n.start), 1);
         if (drag_->samples != 0) {
             NoteEdit edit;
             for (const NoteInterval& n : drag_->notes)

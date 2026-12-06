@@ -70,6 +70,7 @@ private:
     bool drawHumanizeCheckbox(midipad::TriggerBinding& b);
     bool drawLoopForm(int source, midipad::Mapping& m, const LiveState& live);
     void drawAxisLanes(int source, const midipad::Mapping& m, const LiveState& live);
+    bool drawQuantizeForm(int source, midipad::Mapping& m);
     bool drawStepsForm(int source, midipad::Mapping& m);
     bool drawAxisForm(const char* id, midipad::AxisBinding& a, float position, bool trigger = false);
     bool drawFingerForm(int finger, midipad::FingerBinding& f, const LiveState& live);

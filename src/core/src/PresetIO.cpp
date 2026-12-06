@@ -93,6 +93,36 @@ TriggerBinding triggerFromJson(const Json& j, const std::string& where) {
             fail(where + ".note", "expected a MIDI note number or a name like \"C4\"");
         b.number = *note;
         b.velocity = readU7(j, "velocity", 100, where);
+        if (j.contains("random")) {  // drawn at each press, from the note up: {"degrees": [1, 3, 5], "span": 2}
+            const std::string at = where + ".random";
+            const Json& r = j["random"];
+            if (!r.is_object())
+                fail(at, "expected an object");
+            b.random = true;
+            if (r.contains("degrees")) {  // the root is 1
+                if (!r["degrees"].is_array())
+                    fail(at + ".degrees", "expected a list of degrees from 1 to 7");
+                b.randomDegrees = 0;
+                for (const Json& d : r["degrees"]) {
+                    if (!d.is_number_integer() || d.get<int>() < 1 || d.get<int>() > 7)
+                        fail(at + ".degrees", "expected a list of degrees from 1 to 7");
+                    b.randomDegrees = static_cast<std::uint8_t>(b.randomDegrees | (1u << (d.get<int>() - 1)));
+                }
+                if (b.randomDegrees == 0)
+                    fail(at + ".degrees", "expected a list of degrees from 1 to 7");
+            }
+            if (r.contains("span")) {
+                if (!r["span"].is_number_integer() || r["span"].get<int>() < 1 || r["span"].get<int>() > 4)
+                    fail(at + ".span", "expected 1 to 4 octaves");
+                b.randomSpan = static_cast<std::uint8_t>(r["span"].get<int>());
+            }
+            for (const auto& [key, field] : {std::pair{"no_repeat", &b.randomNoRepeat}, std::pair{"weighted", &b.randomWeighted}})
+                if (r.contains(key)) {
+                    if (!r[key].is_boolean())
+                        fail(at + "." + key, "expected true or false");
+                    *field = r[key].get<bool>();
+                }
+        }
     } else if (type == "cc") {
         b.type = ActionType::ControlChange;
         if (!j.contains("cc"))
@@ -246,6 +276,18 @@ Json triggerToJson(const TriggerBinding& b) {
     case ActionType::Note:
         j["type"] = "note";
         j["note"] = b.number;
+        if (b.random) {
+            Json degrees = Json::array();
+            for (int d = 0; d < 7; ++d)
+                if ((b.randomDegrees >> d) & 1u)
+                    degrees.push_back(d + 1);
+            Json r{{"degrees", degrees}, {"span", b.randomSpan}};
+            if (!b.randomNoRepeat)
+                r["no_repeat"] = false;
+            if (b.randomWeighted)
+                r["weighted"] = true;
+            j["random"] = r;
+        }
         if (b.velocity != 100)
             j["velocity"] = b.velocity;
         if (!b.humanize)
@@ -589,7 +631,7 @@ Mapping mappingFromJson(const Json& j, const std::string& where) {
             const std::string at = where + ".loops." + key;
             const auto found = std::find(kLoopSourceKeys.begin(), kLoopSourceKeys.end(), key);
             if (found == kLoopSourceKeys.end())
-                fail(at, "expected \"left\", \"right\", \"finger1\", \"finger2\", \"triggers\", \"tilt\" or \"notes\"");
+                fail(at, "expected \"left\", \"right\", \"finger1\", \"finger2\", \"triggers\", \"tilt\", \"dpad\" or \"notes\"");
             const auto source = found - kLoopSourceKeys.begin();
             requireObject(value, at);
             LoopBinding& loop = m.loops[static_cast<std::size_t>(source)];
@@ -638,6 +680,31 @@ Mapping mappingFromJson(const Json& j, const std::string& where) {
                 if (name == kStepNames.end())
                     fail(here + ".step", "expected 1/32, 1/16, 1/8, 1/4, 1/2 or 1 bar");
                 grid.step = static_cast<int>(name - kStepNames.begin());
+                const std::string held = readString(g, "value", "start", here);
+                if (held == "start")
+                    grid.value = StepValue::Start;
+                else if (held == "mean")
+                    grid.value = StepValue::Mean;
+                else if (held == "peak")
+                    grid.value = StepValue::Peak;
+                else
+                    fail(here + ".value", "expected \"start\", \"mean\" or \"peak\"");
+            }
+            // Quantized on playback: {"grid": "1/16", "strength": 100}.
+            if (value.contains("quantize")) {
+                const std::string here = at + ".quantize";
+                const Json& qj = requireObject(value["quantize"], here);
+                loop.quantize = true;
+                const std::string gridName = readString(qj, "grid", "1/16", here);
+                const auto name = std::find(kStepNames.begin(), kStepNames.end(), gridName);
+                if (name == kStepNames.end())
+                    fail(here + ".grid", "expected 1/32, 1/16, 1/8, 1/4, 1/2 or 1 bar");
+                loop.quantizeGrid = static_cast<int>(name - kStepNames.begin());
+                if (qj.contains("strength")) {
+                    if (!qj["strength"].is_number_integer() || qj["strength"].get<int>() < 50 || qj["strength"].get<int>() > 100)
+                        fail(here + ".strength", "expected 50 to 100");
+                    loop.quantizeStrength = qj["strength"].get<int>();
+                }
             }
         }
     }
@@ -750,9 +817,16 @@ Json mappingToJson(const Mapping& m) {
         lj["cc_y"] = loop.ccY;
         for (int axis = 0; axis < 2; ++axis) {
             const StepGrid& grid = loop.steps[static_cast<std::size_t>(axis)];
-            if (grid.on)
-                lj[axis == 0 ? "steps_x" : "steps_y"] = Json{{"levels", grid.levels}, {"step", kStepNames[static_cast<std::size_t>(std::clamp(grid.step, 0, kStepChoices - 1))]}};
+            if (grid.on) {
+                Json gj{{"levels", grid.levels}, {"step", kStepNames[static_cast<std::size_t>(std::clamp(grid.step, 0, kStepChoices - 1))]}};
+                if (grid.value != StepValue::Start)
+                    gj["value"] = grid.value == StepValue::Mean ? "mean" : "peak";
+                lj[axis == 0 ? "steps_x" : "steps_y"] = gj;
+            }
         }
+        if (loop.quantize)
+            lj["quantize"] = Json{{"grid", kStepNames[static_cast<std::size_t>(std::clamp(loop.quantizeGrid, 0, kStepChoices - 1))]},
+                                  {"strength", std::clamp(loop.quantizeStrength, 50, 100)}};
         loops[std::string(kLoopSourceKeys[s])] = lj;
     }
     if (!loops.empty())

@@ -602,6 +602,7 @@ bool MappingEditor::drawLoopForm(int source, Mapping& m, const LiveState& live) 
     }
     if (source == static_cast<int>(LoopSource::Dpad)) {  // its directions, pressed again on their CCs
         drawAxisLanes(source, m, live);
+        changed |= drawQuantizeForm(source, m);
         if (ImGui::Button("Clear the loop"))
             clearLoopRequest_ = ClearLoop{source, -1};
         ImGui::PopID();
@@ -703,6 +704,7 @@ bool MappingEditor::drawLoopForm(int source, Mapping& m, const LiveState& live) 
         ImGui::PopStyleColor();
     }
     drawAxisLanes(source, m, live);
+    changed |= drawQuantizeForm(source, m);
     changed |= drawStepsForm(source, m);
     drawModulationForm(source, live);
     // Clear one axis' loop, or both.
@@ -927,9 +929,44 @@ bool MappingEditor::drawStepsForm(int source, Mapping& m) {
             grid.step = step;
             changed = true;
         }
+        ImGui::SameLine();
+        ImGui::SetNextItemWidth(ImGui::GetFontSize() * 5.5f);
+        static const char* kHolds[] = {"Start", "Mean", "Peak"};
+        int held = static_cast<int>(grid.value);
+        if (ImGui::Combo("Holds", &held, kHolds, 3) && held != static_cast<int>(grid.value)) {
+            grid.value = static_cast<StepValue>(held);
+            changed = true;
+        }
         ImGui::EndDisabled();
         ImGui::PopID();
     }
+    return changed;
+}
+
+// Quantize: the loop's changes moved towards a grid as it plays, the recording kept.
+bool MappingEditor::drawQuantizeForm(int source, Mapping& m) {
+    bool changed = false;
+    LoopBinding& loop = m.loops[static_cast<std::size_t>(source)];
+    ImGui::PushID("quantize");
+    ImGui::AlignTextToFramePadding();
+    changed |= ImGui::Checkbox("Quantize", &loop.quantize);
+    ImGui::BeginDisabled(!loop.quantize);
+    ImGui::SameLine();
+    ImGui::SetNextItemWidth(ImGui::GetFontSize() * 5);
+    int grid = std::clamp(loop.quantizeGrid, 0, kStepChoices - 1);
+    if (ImGui::Combo("Grid", &grid, kStepNames.data(), kStepChoices) && grid != loop.quantizeGrid) {
+        loop.quantizeGrid = grid;
+        changed = true;
+    }
+    ImGui::SameLine();
+    ImGui::SetNextItemWidth(ImGui::GetFontSize() * 7);
+    int strength = std::clamp(loop.quantizeStrength, 50, 100);
+    if (ImGui::SliderInt("Strength", &strength, 50, 100, "%d %%") && strength != loop.quantizeStrength) {
+        loop.quantizeStrength = strength;
+        changed = true;
+    }
+    ImGui::EndDisabled();
+    ImGui::PopID();
     return changed;
 }
 
@@ -961,12 +998,65 @@ bool MappingEditor::drawTriggerEditor(TriggerBinding& b) {
     switch (b.type) {
     case ActionType::None:
         break;
-    case ActionType::Note:
+    case ActionType::Note: {
+        // Its pitch: the note set, or one drawn at each press from it up.
+        ImGui::AlignTextToFramePadding();
+        ImGui::TextUnformatted("Pitch");
+        ImGui::SameLine();
+        if (ImGui::RadioButton("Fixed", !b.random) && b.random) {
+            b.random = false;
+            changed = true;
+        }
+        ImGui::SameLine();
+        if (ImGui::RadioButton("Random", b.random) && !b.random) {
+            b.random = true;
+            changed = true;
+        }
         changed |= drawNoteField(b.number);
+        if (b.random) {
+            std::vector<int> scale;
+            if (key_) {
+                scale = scalePitchClasses(*key_);
+            } else {
+                for (int step : {0, 2, 4, 5, 7, 9, 11})
+                    scale.push_back((b.number + step) % 12);
+            }
+            static constexpr const char* kDegrees[] = {"Root", "2nd", "3rd", "4th", "5th", "6th", "7th"};
+            ImGui::AlignTextToFramePadding();
+            ImGui::TextUnformatted("Picks among");
+            std::string notes;
+            for (int d = 0; d < static_cast<int>(scale.size()) && d < 7; ++d) {
+                ImGui::SameLine();
+                bool on = (b.randomDegrees >> d) & 1u;
+                ImGui::PushID(d);
+                if (ImGui::Checkbox(kDegrees[d], &on)) {
+                    const auto next = static_cast<std::uint8_t>(on ? b.randomDegrees | (1u << d) : b.randomDegrees & ~(1u << d));
+                    if (next != 0) {  // one degree at least
+                        b.randomDegrees = next;
+                        changed = true;
+                    }
+                }
+                ImGui::PopID();
+                if ((b.randomDegrees >> d) & 1u)
+                    notes += (notes.empty() ? "" : ", ") + pitchName(scale[static_cast<std::size_t>(d)], flats());
+            }
+            ImGui::TextDisabled("%s%s", key_ ? (keyName(*key_) + ": ").c_str() : (pitchName(b.number % 12) + " major: ").c_str(), notes.c_str());
+            int span = std::clamp<int>(b.randomSpan, 1, 4);
+            ImGui::SetNextItemWidth(ImGui::GetFontSize() * 7);
+            if (ImGui::SliderInt("Span", &span, 1, 4, span == 1 ? "1 octave" : "%d octaves") && span != b.randomSpan) {
+                b.randomSpan = static_cast<std::uint8_t>(span);
+                changed = true;
+            }
+            ImGui::SameLine();
+            ImGui::TextDisabled("%s to %s", noteName(b.number, flats()).c_str(), noteName(std::min(127, b.number + 12 * span - 1), flats()).c_str());
+            changed |= ImGui::Checkbox("Never the same twice in a row", &b.randomNoRepeat);
+            changed |= ImGui::Checkbox("Weighted: root and 5th more often", &b.randomWeighted);
+        }
         changed |= sliderU7("Velocity", b.velocity, 1, 127);
         changed |= modeRadio(b.mode);
         changed |= drawHumanizeCheckbox(b);
         break;
+    }
     case ActionType::ControlChange:
         changed |= inputU7("CC number", b.number);
         changed |= sliderU7("Value on press", b.onValue);

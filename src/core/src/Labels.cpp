@@ -145,6 +145,13 @@ std::string describe(const TriggerBinding& b, bool flats) {
         return "-";
     case ActionType::Note: {
         std::string s = "Note " + noteName(b.number, flats) + " (" + std::to_string(b.number) + ")";
+        if (b.random) {
+            s += ", random: degrees";
+            for (int d = 0; d < 7; ++d)
+                if ((b.randomDegrees >> d) & 1u)
+                    s += " " + std::to_string(d + 1);
+            s += " over " + std::to_string(b.randomSpan) + (b.randomSpan == 1 ? " octave" : " octaves");
+        }
         if (b.velocity != 100)
             s += ", vel. " + std::to_string(b.velocity);
         return withMode(s, b.mode);

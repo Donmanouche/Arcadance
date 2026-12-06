@@ -663,6 +663,12 @@ private:
     std::bitset<kSlotCount> pressed_;
     std::array<Sounding, kSlotCount> held_{};
     std::array<ChordNotes, kChannelCount> lastChord_{};  // the chord played last on each channel, for voice leading
+    std::array<int, kChannelCount> lastRandom_ = [] {  // the note a RandomNote drew last on each channel (-1: none)
+        std::array<int, kChannelCount> a{};
+        a.fill(-1);
+        return a;
+    }();
+    int drawRandomNote(const TriggerBinding& binding, int channel);
     std::array<std::array<Sounding, kSlotCount>, kChannelCount> latched_{};
     std::array<std::uint8_t, kChannelCount> frozen_{};
     std::array<std::array<float, kAxisCount>, kChannelCount> frozenAt_{};  // where frozen axes stopped
@@ -786,6 +792,8 @@ private:
     // Is that axis enabled in the mapping of `channel` (and a finger in axis mode)?
     bool trackEnabled(int channel, int track) const;
     int stepLength(std::size_t index) const;  // see loopStepSamples
+    int gridLength(std::size_t index, int choice) const;  // samples of kStepBeats[choice] for a loop
+    int quantizedSample(std::size_t index, double phase) const;  // the sample a quantized loop plays at `phase`
     // Its playing value: held on the step grid's levels when it plays in steps.
     float stepped(std::size_t index, float v) const;
     std::array<Loop, kChannelCount * kChannelLoops> loops_;

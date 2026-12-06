@@ -90,6 +90,16 @@ struct TriggerBinding {
     std::array<std::uint8_t, kMaxEffectRepeats> effectVelocity = kFullEffectVelocity;  // percent, per repeat
     std::int8_t effectTranspose = 0;  // Delay
     std::uint8_t effectFeedback = 60;  // Delay, percent
+    // Note, `random`: at each press, a note drawn among the degrees ticked
+    // (bit 0 the root, bit 6 the 7th) of the tonality (without one, of the
+    // major scale of `number`'s pitch class), from `number` up over
+    // randomSpan octaves; never the note before when randomNoRepeat; the root
+    // and the 5th twice as often when randomWeighted. It lasts as the press.
+    bool random = false;
+    std::uint8_t randomDegrees = 0b1010101;  // root, 3rd, 5th, 7th
+    std::uint8_t randomSpan = 2;             // 1 to 4 octaves
+    bool randomNoRepeat = true;
+    bool randomWeighted = false;
 
     bool isSet() const { return type != ActionType::None; }
 };
@@ -139,10 +149,14 @@ enum class LoopPlayback : std::uint8_t { Forward, Reverse, BackAndForth, Envelop
 
 // A movement loop played in steps: each step holds one value, on one of
 // `levels` levels of the CC range. `step` indexes kStepBeats.
+// `value`: what a step holds: the value where it starts, the mean of its
+// samples, or the highest of them.
+enum class StepValue : std::uint8_t { Start, Mean, Peak };
 struct StepGrid {
     bool on = false;
     int levels = 8;  // 2 to 128
     int step = 1;    // 1/32, 1/16, 1/8, 1/4, 1/2, 1 bar
+    StepValue value = StepValue::Start;
     friend bool operator==(const StepGrid&, const StepGrid&) = default;
 };
 inline constexpr int kStepChoices = 6;
@@ -159,6 +173,12 @@ struct LoopBinding {
     // CCs), which the control takes over while it moves. New presets play on
     // the axis' CC, those of 0.2.47 and before on their own.
     bool ownCcs = true;
+    // Quantized on playback (the recording kept): each change of the loop moved
+    // towards the nearest line of a grid of kStepBeats[quantizeGrid], by
+    // quantizeStrength percent (50 to 100).
+    bool quantize = false;
+    int quantizeGrid = 1;
+    int quantizeStrength = 100;
     friend bool operator==(const LoopBinding&, const LoopBinding&) = default;
 };
 
