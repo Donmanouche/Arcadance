@@ -184,6 +184,7 @@ void Runtime::copyTracks(int channel, int from, int to, std::uint16_t tracks) {
     commands_.push({Command::Kind::CopyTracks, channel, from, to, static_cast<int>(tracks)});
 }
 void Runtime::setRecordSlot(int channel, int slot) { commands_.push({Command::Kind::RecordSlot, channel, slot}); }
+void Runtime::previewNote(int channel, int note, int velocity) { commands_.push({Command::Kind::PreviewNote, channel, note, -1, velocity}); }
 
 void Runtime::stretchLoop(int source, int axis, int steps) { commands_.push({Command::Kind::StretchLoop, source, steps, axis}); }
 
@@ -748,6 +749,8 @@ void Runtime::run(std::stop_token stop, Options options, std::shared_ptr<const P
                 engine.selectClip(command->channel, command->value);
             } else if (command->kind == Command::Kind::RecordSlot) {
                 engine.setRecordSlot(command->channel, command->value);
+            } else if (command->kind == Command::Kind::PreviewNote) {
+                engine.previewNote(command->channel, command->value, command->extra);
             } else if (command->kind == Command::Kind::StretchLoop) {  // `channel` holds the source
                 if (command->axis < 0)
                     engine.stretchLoop(engine.channel(), command->channel, command->value);

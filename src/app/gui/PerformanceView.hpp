@@ -302,6 +302,8 @@ public:
     };
     std::optional<NoteValueAsk> takeNoteValueAsk() { return std::exchange(noteValueAsk_, std::nullopt); }
     std::optional<NoteEdit> takeNoteEdit() { return std::exchange(noteEdit_, std::nullopt); }
+    // A note the editor added or picked, to be heard: (note, velocity).
+    std::optional<std::pair<int, int>> takePreview() { return std::exchange(preview_, std::nullopt); }
     // Escape, during the last drawNoteEditor(), cancelled a drag or cleared the
     // selection: the window should stay open.
     bool tookEscape() const { return escapeTaken_; }
@@ -313,6 +315,14 @@ public:
     // The note editor's grid, in steps a beat (2: eighths, 3: eighth triplets,
     // 4: sixteenths, 6, 8); 0: none (moves are free, notes go on sixteenths).
     int editorGrid() const { return editorGrid_; }
+    // The editor's grid step in samples (0: no grid): editorGrid_ steps a beat
+    // on a synced loop, 2 x editorGrid_ a second (1/8 s for 4) on a free one.
+    double editorStep(const midipad::LoopStatus& st) const {
+        if (editorGrid_ <= 0)
+            return 0;
+        return st.beats > 0 ? static_cast<double>(st.length) / (st.beats * editorGrid_)
+                            : static_cast<double>(midipad::Engine::kLoopRateHz) / (2.0 * editorGrid_);
+    }
     void setEditorGrid(int stepsPerBeat) { editorGrid_ = stepsPerBeat; }
     // The note editor as a panel in the modules' place, the buttons still below:
     // draw() leaves it the room, panelRect() says where.
@@ -430,6 +440,7 @@ private:
     // so once there is a loop.
     void menuOnRightClick(const MenuTarget& target, bool recorded, bool locked, const ImVec2* a = nullptr, const ImVec2* b = nullptr);
     std::optional<NoteEdit> noteEdit_;
+    std::optional<std::pair<int, int>> preview_;
     int quantize_ = 0;
     std::array<std::string, midipad::Engine::kClipSlots> rowNames_{};
     ClipNames clipNames_{};

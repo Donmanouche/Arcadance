@@ -219,6 +219,7 @@ public:
     void copyTracks(int channel, int from, int to, std::uint16_t tracks);  // Engine::copyTracks
     void stopClip(int channel) { launchClip(channel, midipad::Engine::kClipSlots); }
     void setRecordSlot(int channel, int slot);
+    void previewNote(int channel, int note, int velocity);  // heard a moment, as the note editor adds or picks it
     // The session screen from the controller (Engine::setSessionMode); what
     // the controller asks of it, oldest first.
     void setSessionMode(bool on) { sessionMode_.store(on, std::memory_order_relaxed); }
@@ -322,7 +323,7 @@ private:
     struct Command {
         enum class Kind : std::uint8_t {
             SetChannel, Panic, ClearLoop, ToggleLock, ChainStep, ChainThen, ChainGo, ChainStop, ClearClip, CopyClip, ResetShape, LaunchClip, SelectClip, CopyTracks, RecordSlot, StretchLoop, AmplifyLoop, AxisLength, PauseLoops, PlayLoops,
-            SaveLoops, LoadLoops, RestoreClip, LoadChains, LoadSong, SongPlay, SongStop, SongLoop, SongLoopRange, Mute, Solo, MuteSolo, Modulation, ModulationCc, OffsetLoop, EditNotes, RecenterTilt
+            SaveLoops, LoadLoops, RestoreClip, LoadChains, LoadSong, SongPlay, SongStop, SongLoop, SongLoopRange, Mute, Solo, MuteSolo, Modulation, ModulationCc, OffsetLoop, EditNotes, RecenterTilt, PreviewNote
         } kind;
         int channel = 0;
         int value = 0;

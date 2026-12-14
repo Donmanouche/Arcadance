@@ -2160,8 +2160,11 @@ void GuiApp::drawNotesPanel(const LiveState& live) {
     const auto bit = static_cast<std::uint16_t>(1u << ch);
     const bool chromatic = (preset_.chromaticChannels & bit) != 0;
     LoopPlayback playback = preset_.forChannel(ch).loops[kNotes].playback;
-    static constexpr std::pair<int, const char*> kGrids[] = {{0, "No grid"}, {2, "1/8"}, {3, "1/8 T"}, {4, "1/16"}, {6, "1/16 T"}, {8, "1/32"}};
-    const char* gridName = "1/16";
+    // A synced loop's grid in notes; a free one's in fractions of a second.
+    static constexpr std::pair<int, const char*> kBeatGrids[] = {{0, "No grid"}, {2, "1/8"}, {3, "1/8 T"}, {4, "1/16"}, {6, "1/16 T"}, {8, "1/32"}};
+    static constexpr std::pair<int, const char*> kFreeGrids[] = {{0, "No grid"}, {2, "1/4 s"}, {3, "1/6 s"}, {4, "1/8 s"}, {6, "1/12 s"}, {8, "1/16 s"}};
+    const auto& kGrids = st.beats > 0 ? kBeatGrids : kFreeGrids;
+    const char* gridName = st.beats > 0 ? "1/16" : "1/8 s";
     for (const auto& [steps, name] : kGrids)
         if (steps == performance_.editorGrid())
             gridName = name;
@@ -4397,6 +4400,9 @@ void GuiApp::drawPerformance(const LiveState& live) {
     performance_.syncSounding(live.soundingNotes, ImGui::GetTime());
     if (sessionView_ || songView_)
         screenKeys(live);
+    else if (notesPanel_ && !overlaySpec_ && !optionsOpen_ && !menu_ && !ImGui::IsPopupOpen(nullptr, ImGuiPopupFlags_AnyPopupId) &&
+             !ImGui::GetIO().WantTextInput)
+        ImGui::GetIO().ConfigFlags &= ~ImGuiConfigFlags_NavEnableKeyboard;  // the note editor's arrows move notes, not the focus
     else
         ImGui::GetIO().ConfigFlags |= ImGuiConfigFlags_NavEnableKeyboard;
     auto color = [](ImU32 c) { return ImGui::ColorConvertU32ToFloat4(c); };
@@ -5161,6 +5167,8 @@ void GuiApp::drawPerformance(const LiveState& live) {
         valueAskNotes_ = std::move(ask->notes);
         openValueAsk_ = true;
     }
+    if (const auto heard = performance_.takePreview())  // a note the editor added or picked
+        runtime_->previewNote(live.channel, heard->first, heard->second);
     if (auto edit = performance_.takeNoteEdit()) {  // from the note loop's editor (the last frame's)
         // Undoable: the clip as it is, first.
         const char* what = edit->loopLength > 0                                  ? "Loop length"

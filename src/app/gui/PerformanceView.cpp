@@ -2007,6 +2007,7 @@ void PerformanceView::drawPianoRoll(const Mapping& m, const LiveState& live, flo
         dl->PushClipRect(ImVec2(gx0 - px(2), ay0), ImVec2(ax1, ay1), true);  // zoomed, nothing over the keyboard
         if (st.beats > 0) {
             beatGrid(dl, gMedium, xAtSample(0), xAtSample(shownLength), ay0, ay1, newLength > st.length ? newBeats : st.beats, beatsPerBar_);
+
         } else {
             const float halfSecond = static_cast<float>(Engine::kLoopRateHz) * 0.5f;
             for (float s2 = halfSecond; s2 < shownLength; s2 += halfSecond)
@@ -2019,6 +2020,10 @@ void PerformanceView::drawPianoRoll(const Mapping& m, const LiveState& live, flo
                 text(dl, gMedium, px(10), xAtSample(static_cast<float>(sec * Engine::kLoopRateHz)) + px(3), ay0 + px(6.5f), T::kLabel,
                      std::to_string(sec) + " s", H::Left, V::Middle);
         }
+        if (const double gstep = editorStep(st); editing_ && gstep > 0 && xAtSample(static_cast<float>(gstep)) - xAtSample(0) >= px(6))
+            for (int k = 1; k * gstep < shownLength; ++k)  // the editor's grid between the beats (or half seconds)
+                dl->AddLine(ImVec2(xAtSample(static_cast<float>(k * gstep)), ay0 + px(13)), ImVec2(xAtSample(static_cast<float>(k * gstep)), ay1),
+                            IM_COL32(255, 255, 255, 10));
         dl->AddLine(ImVec2(xAtSample(0), ay0), ImVec2(xAtSample(0), ay1), IM_COL32(255, 255, 255, 90), px(1.2f));
         text(dl, gMedium, px(9.5f), xAtSample(0) + px(3), ay1 - px(6), T::kDim, "start", H::Left, V::Middle);
         // Beneath the loop, what is played live scrolls by as without a loop, from
@@ -2047,10 +2052,8 @@ void PerformanceView::drawPianoRoll(const Mapping& m, const LiveState& live, flo
             // Lengths: every selected note alike, the grabbed end onto the
             // quantize grid; each keeps a sample, and ends inside the loop.
             double moved = static_cast<double>(sampleAt - drag_->grabSample);
-            if (editorGrid_ > 0 && st.beats > 0) {
-                const double step = static_cast<double>(st.length) / (st.beats * editorGrid_);
+            if (const double step = editorStep(st); step > 0)
                 moved = std::max(step, std::round((drag_->grabEnd + moved) / step) * step) - drag_->grabEnd;
-            }
             int shortest = -(1 << 30), longest = 1 << 30;
             for (const NoteInterval& n : drag_->notes) {
                 shortest = std::max(shortest, 1 - std::max(static_cast<int>(n.end - n.start), 1));
@@ -2066,10 +2069,8 @@ void PerformanceView::drawPianoRoll(const Mapping& m, const LiveState& live, flo
                 highest = std::max<int>(highest, n.note);
             }
             double moved = static_cast<double>(sampleAt - drag_->grabSample);
-            if (editorGrid_ > 0 && st.beats > 0) {
-                const double step = static_cast<double>(st.length) / (st.beats * editorGrid_);
+            if (const double step = editorStep(st); step > 0)
                 moved = std::round((first + moved) / step) * step - first;
-            }
             drag_->samples = std::clamp(static_cast<int>(std::lround(moved)), -first, std::max(st.length - 1 - last, -first));
             const int rows = static_cast<int>(std::lround((drag_->grabY - mouse.y) / rowH));
             drag_->semitones = byDegrees ? rows : std::clamp(rows, -lowest, 127 - highest);  // degrees, or semitones
@@ -2309,8 +2310,9 @@ void PerformanceView::drawPianoRoll(const Mapping& m, const LiveState& live, flo
     const bool byDegrees = scaleMoves_ && key_.has_value();
     // The grid notes are added and quantized on: the editor's grid (sixteenths
     // with none) on a synced loop, eighths of a second on a free one.
-    const double gridStep = st.beats > 0 ? static_cast<double>(st.length) / (st.beats * (editorGrid_ > 0 ? editorGrid_ : 4))
-                                         : static_cast<double>(Engine::kLoopRateHz) / 8.0;
+    const double gridStep = editorStep(st) > 0 ? editorStep(st)
+                            : st.beats > 0 ? static_cast<double>(st.length) / (st.beats * 4)
+                                           : static_cast<double>(Engine::kLoopRateHz) / 8.0;
     // The selection keeps only notes still there (once an edit had time to land).
     if (time_ - lastNoteEdit_ > 0.5)
         std::erase_if(selection_, [&](const LoopNoteRef& r) {
@@ -2376,6 +2378,7 @@ void PerformanceView::drawPianoRoll(const Mapping& m, const LiveState& live, flo
         } else {
             if (!selected(n))
                 selection_ = {{n.start, n.note}};
+            preview_ = std::pair{static_cast<int>(n.note), static_cast<int>(n.velocity)};  // heard as it is picked
             NoteDrag d;
             for (int i = 0; i < live.noteLoopCount; ++i)
                 if (selected(noteAt(i)))
@@ -2394,16 +2397,14 @@ void PerformanceView::drawPianoRoll(const Mapping& m, const LiveState& live, flo
         for (int i = 0; i < live.noteLoopCount; ++i)
             if (const int l = noteAt(i).end - noteAt(i).start; l > 0)
                 lengths.push_back(l);
+        // Without a grid (synced loop, grid "none"): where the mouse is, the median length as it is.
+        const bool snaps = editorGrid_ > 0;
         double steps = 1.0;
         if (!lengths.empty()) {
             std::nth_element(lengths.begin(), lengths.begin() + static_cast<std::ptrdiff_t>(lengths.size() / 2), lengths.end());
-            steps = std::max(1.0, std::round(lengths[lengths.size() / 2] / step));
+            steps = snaps ? std::max(1.0, std::round(lengths[lengths.size() / 2] / step)) : lengths[lengths.size() / 2] / step;
         }
-        const int start = static_cast<int>(std::lround(std::floor(std::max(sampleAt, 0.0f) / step) * step));
-        int nextStart = st.length - 1;  // the next note after it, whatever its pitch
-        for (int i = 0; i < live.noteLoopCount; ++i)
-            if (noteAt(i).start > start)
-                nextStart = std::min(nextStart, static_cast<int>(noteAt(i).start));
+        int start = static_cast<int>(std::lround(snaps ? std::floor(std::max(sampleAt, 0.0f) / step) * step : std::max(sampleAt, 0.0f)));
         int note = std::clamp(static_cast<int>(std::floor(low + (ay1 - mouse.y) / rowH)), 0, 127);
         if (byDegrees)
             for (int d = 0; d < 7; ++d) {
@@ -2416,6 +2417,14 @@ void PerformanceView::drawPianoRoll(const Mapping& m, const LiveState& live, flo
                     break;
                 }
             }
+        // Snapped back into a note of its row (a double-click just after it): it starts where that one ends.
+        for (int i = 0; i < live.noteLoopCount; ++i)
+            if (noteAt(i).note == note && noteAt(i).start < start && noteAt(i).end > start)
+                start = snaps ? static_cast<int>(std::lround(std::ceil(noteAt(i).end / step - 1e-6) * step)) : static_cast<int>(noteAt(i).end);
+        int nextStart = st.length - 1;  // the next note after it on its row
+        for (int i = 0; i < live.noteLoopCount; ++i)
+            if (noteAt(i).note == note && noteAt(i).start > start)
+                nextStart = std::min(nextStart, static_cast<int>(noteAt(i).start));
         if (start < st.length - 1) {
             NoteInterval n;
             n.start = start;
@@ -2425,6 +2434,7 @@ void PerformanceView::drawPianoRoll(const Mapping& m, const LiveState& live, flo
             NoteEdit edit;
             edit.added = {n};
             noteEdit_ = std::move(edit);
+            preview_ = std::pair{static_cast<int>(n.note), static_cast<int>(n.velocity)};  // heard as it is added
             lastNoteEdit_ = time_;
             selection_ = {{n.start, n.note}};
         }
@@ -5510,11 +5520,25 @@ void PerformanceView::drawDpad(const Mapping& m, const LiveState& live, float x,
             dl->AddRectFilled(a, b, active || sounding ? alpha(accent_, active ? 0.35f : 0.2f) : kBadge, ch * 0.5f);
             if (active || sounding)
                 dl->AddRect(a, b, alpha(accent_, active ? 1.0f : 0.6f), ch * 0.5f, px(1.2f));
-            arrow(ImVec2(a.x + px(8), (a.y + b.y) * 0.5f), sp.dx, sp.dy, px(8), active || sounding ? T::kText : T::kLabel);
-            text(dl, gCondensed, px(12.5f), a.x + px(15), (a.y + b.y) * 0.5f, t.isSet() ? T::kText : T::kDim,
-                 fit(gCondensed, px(12.5f), compact(t, flats_), b.x - px(4) - (a.x + px(15))), H::Left, V::Middle);
-            if (toggle)  // on its corner, the name keeping the room
-                toggleMark(dl, ImVec2(b.x - px(3), a.y + px(2)), px(3.5f), active || sounding ? accent_ : T::kLabel);
+            // As on the pad: the left column from its left edge, the right one from its right
+            // edge (its arrow outside), the middle one centred.
+            const float cy = (a.y + b.y) * 0.5f, room = b.x - a.x - px(19);
+            const std::string what = fit(gCondensed, px(12.5f), compact(t, flats_), room);
+            const float tw = textWidth(gCondensed, px(12.5f), what);
+            const ImU32 arrowCol = active || sounding ? T::kText : T::kLabel, textCol = t.isSet() ? T::kText : T::kDim;
+            if (c == 0) {
+                arrow(ImVec2(a.x + px(8), cy), sp.dx, sp.dy, px(8), arrowCol);
+                text(dl, gCondensed, px(12.5f), a.x + px(15), cy, textCol, what, H::Left, V::Middle);
+            } else if (c == 2) {
+                arrow(ImVec2(b.x - px(8), cy), sp.dx, sp.dy, px(8), arrowCol);
+                text(dl, gCondensed, px(12.5f), b.x - px(15), cy, textCol, what, H::Right, V::Middle);
+            } else {
+                const float x0 = (a.x + b.x) * 0.5f - (tw + px(11)) * 0.5f;
+                arrow(ImVec2(x0 + px(4), cy), sp.dx, sp.dy, px(8), arrowCol);
+                text(dl, gCondensed, px(12.5f), x0 + px(11), cy, textCol, what, H::Left, V::Middle);
+            }
+            if (toggle)  // on its outer corner, the name keeping the room
+                toggleMark(dl, ImVec2(c == 2 ? a.x + px(3) : b.x - px(3), a.y + px(2)), px(3.5f), active || sounding ? accent_ : T::kLabel);
             if (hoverButton(("##dir" + std::to_string(r * 3 + c)).c_str(), a, b))
                 click("dpad:" + std::string(toString(sp.dir)));
         }

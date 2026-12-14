@@ -2293,6 +2293,9 @@ void Engine::tidyNoteLoop(int channel) {
     auto& events = eventsOf(channel);
     if (loop.length < 2)
         return;
+    // In time order first: notes added or moved come at the end, or out of
+    // place, and the overlaps below are judged from one note to the next.
+    sortEvents(events, [](const NoteEvent& a, const NoteEvent& b) { return a.at != b.at ? a.at < b.at : !a.on && b.on; });
     // The notes as spans: each release closes the note of its press (a
     // release of no press, the first one on of its pitch).
     spans_.clear();
@@ -2473,6 +2476,33 @@ bool Engine::moveLoopNotes(int channel, const std::vector<LoopNoteRef>& notes, i
             e.at = std::clamp(e.at + samples, 0, loop.length - 1);
             e.note = static_cast<std::uint8_t>(note);
         }
+    }
+    // A note landing where another of its pitch starts replaces it (that one and its release go).
+    std::vector<bool> isMoved(events.size(), false), drop(events.size(), false);
+    for (const auto& f : found)
+        for (const int i : {f[0], f[1]})
+            if (i >= 0)
+                isMoved[static_cast<std::size_t>(i)] = true;
+    for (const auto& f : found) {
+        const NoteEvent& m = events[static_cast<std::size_t>(f[0])];
+        for (std::size_t i = 0; i < events.size(); ++i) {
+            const NoteEvent& e = events[i];
+            if (isMoved[i] || drop[i] || !e.on || e.note != m.note || e.at != m.at)
+                continue;
+            drop[i] = true;
+            for (std::size_t j = i + 1; j < events.size(); ++j)  // its release: the next of its pitch and press
+                if (!isMoved[j] && !drop[j] && !events[j].on && events[j].note == e.note && events[j].press == e.press) {
+                    drop[j] = true;
+                    break;
+                }
+        }
+    }
+    if (std::find(drop.begin(), drop.end(), true) != drop.end()) {
+        std::size_t k = 0;
+        for (std::size_t i = 0; i < events.size(); ++i)
+            if (!drop[i])
+                events[k++] = events[i];
+        events.resize(k);
     }
     tidyNoteLoop(channel);  // in order again; notes they land on are cut short
     return true;
@@ -3265,6 +3295,15 @@ void Engine::navigate() {
         pushSessionEvent(*hatNav_);
         hatNavNext_ = now_ + repeat;
     }
+}
+
+void Engine::previewNote(int channel, int note, int velocity) {
+    channel = std::clamp(channel, 0, kChannelCount - 1);
+    note = std::clamp(note, 0, 127);
+    if (silenced(channel))
+        return;
+    sendNow(MidiMessage::noteOn(channel, note, std::clamp(velocity, 1, 127)));
+    sendAt(now_ + 250'000'000ull, MidiMessage::noteOff(channel, note));
 }
 
 void Engine::setRecordSlot(int channel, int slot) {

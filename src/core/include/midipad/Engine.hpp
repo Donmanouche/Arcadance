@@ -316,6 +316,8 @@ public:
     void selectClip(int channel, int slot);
     void stopClip(int channel) { launchClip(channel, kClipSlots); }
     void setRecordSlot(int channel, int slot);
+    // A note heard a quarter of a second on `channel` (the note editor's), recorded nowhere.
+    void previewNote(int channel, int note, int velocity);
     // A clip emptied (the current one stops); a clip copied into another slot
     // (false when there is nothing to copy). Chain steps on an empty clip are skipped.
     void clearClip(int channel, int slot);
