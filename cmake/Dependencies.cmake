@@ -61,6 +61,20 @@ if(MIDIPAD_BUILD_APP)
     include(${link_SOURCE_DIR}/AbletonLinkConfig.cmake)
     set(CMAKE_CXX_STANDARD ${MIDIPAD_CXX_STANDARD})
 
+    # CLAP (MIT): the plugin format's headers.
+    if(MIDIPAD_BUILD_CLAP)
+        FetchContent_Declare(clap
+            GIT_REPOSITORY https://github.com/free-audio/clap.git
+            GIT_TAG 1.2.7
+            GIT_SHALLOW TRUE)
+        FetchContent_GetProperties(clap)
+        if(NOT clap_POPULATED)
+            FetchContent_Populate(clap)
+        endif()
+        add_library(clap_headers INTERFACE)
+        target_include_directories(clap_headers SYSTEM INTERFACE ${clap_SOURCE_DIR}/include)
+    endif()
+
     # Dear ImGui has no CMake project: build it with its SDL3 backends.
     add_library(imgui STATIC
         ${imgui_SOURCE_DIR}/imgui.cpp

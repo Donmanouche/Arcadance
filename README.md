@@ -110,6 +110,8 @@ can be undone.
 - **Internal clock** with MIDI Clock out, so drum machines and sequencers follow
   Arcadance. Set the tempo with the wheel, type it, or tap it.
 - **Or play free**, no grid at all.
+- **Inside your DAW** as a CLAP plugin: the DAW's tempo, beat and Play / Stop,
+  the MIDI straight onto the plugin's track, the session saved with the project.
 - Quantize your notes to 1/8, 1/16 or 1/32 without delaying what you hear;
   humanize velocity and timing for a looser feel.
 
@@ -132,7 +134,7 @@ can be undone.
 
 ## Get started in five minutes
 
-1. Download the AppImage from the
+1. Download the AppImage (or the `.deb`) from the
    [latest release](https://github.com/Donmanouche/Arcadance/releases), make it
    executable and run it:
 
@@ -179,6 +181,25 @@ password). Choose `VirMIDI N-0` in Arcadance and `Virtual Raw MIDI` as the input
 of the other program.
 
 ![The Settings window](docs/media/settings.png)
+
+## In your DAW: the CLAP plugin
+
+`Arcadance.clap` is Arcadance as a plugin, for Bitwig, Reaper and the other
+CLAP hosts on Linux. Put it on an instrument track, before the synth: it opens
+Arcadance in its own window, plays onto that track, follows the DAW's tempo and
+transport, and its loops, clips, chains and song are saved with the project.
+Notes coming into the track pass through.
+
+Copy it into `~/.clap/` (or `/usr/lib/clap/`), or install the `.deb` of the
+release, which installs the program, its menu entry and desktop icon, and the
+plugin:
+
+```bash
+sudo apt install ./arcadance_*_amd64.deb
+```
+
+One Arcadance plugin at a time has the window and the controller; others in the
+same DAW pass their notes through.
 
 ## Without a window
 

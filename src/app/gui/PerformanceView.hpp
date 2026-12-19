@@ -304,6 +304,8 @@ public:
     std::optional<NoteEdit> takeNoteEdit() { return std::exchange(noteEdit_, std::nullopt); }
     // A note the editor added or picked, to be heard: (note, velocity).
     std::optional<std::pair<int, int>> takePreview() { return std::exchange(preview_, std::nullopt); }
+    // A clip dragged to the window's edge, to go on out of it (channel, slot).
+    std::optional<std::pair<int, int>> takeDragOut() { return std::exchange(dragOut_, std::nullopt); }
     // Escape, during the last drawNoteEditor(), cancelled a drag or cleared the
     // selection: the window should stay open.
     bool tookEscape() const { return escapeTaken_; }
@@ -441,6 +443,8 @@ private:
     void menuOnRightClick(const MenuTarget& target, bool recorded, bool locked, const ImVec2* a = nullptr, const ImVec2* b = nullptr);
     std::optional<NoteEdit> noteEdit_;
     std::optional<std::pair<int, int>> preview_;
+    std::optional<std::pair<int, int>> dragOut_;
+    bool dragOutAsked_ = false;  // once a drag
     int quantize_ = 0;
     std::array<std::string, midipad::Engine::kClipSlots> rowNames_{};
     ClipNames clipNames_{};

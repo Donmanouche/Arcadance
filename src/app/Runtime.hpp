@@ -19,8 +19,55 @@
 #include <thread>
 #include <vector>
 
-// Where the beat comes from: none (free), Arcadance's own clock, or Ableton Link.
-enum class ClockMode : std::uint8_t { Free, Internal, Link };
+// Where the beat comes from: none (free), Arcadance's own clock, Ableton
+// Link, or the DAW hosting the plugin.
+enum class ClockMode : std::uint8_t { Free, Internal, Link, Host };
+
+// The DAW's transport, for the plugin: written by its audio thread at each
+// block, read by the input thread. A sequence lock: neither ever waits.
+class HostClock {
+public:
+    struct State {
+        bool valid = false;    // a block came with the DAW's tempo and position
+        bool playing = false;
+        double beat = 0, tempo = 120;
+        std::uint64_t atNs = 0;  // SDL_GetTicksNS() when the block started
+    };
+    void write(const State& s) {  // the audio thread only
+        const unsigned n = seq_.load(std::memory_order_relaxed);
+        seq_.store(n + 1, std::memory_order_relaxed);
+        std::atomic_thread_fence(std::memory_order_release);
+        valid_.store(s.valid, std::memory_order_relaxed);
+        playing_.store(s.playing, std::memory_order_relaxed);
+        beat_.store(s.beat, std::memory_order_relaxed);
+        tempo_.store(s.tempo, std::memory_order_relaxed);
+        at_.store(s.atNs, std::memory_order_relaxed);
+        seq_.store(n + 2, std::memory_order_release);
+    }
+    State read() const {
+        State s;
+        for (int tries = 0; tries < 64; ++tries) {
+            const unsigned a = seq_.load(std::memory_order_acquire);
+            if (a & 1u)
+                continue;
+            s.valid = valid_.load(std::memory_order_relaxed);
+            s.playing = playing_.load(std::memory_order_relaxed);
+            s.beat = beat_.load(std::memory_order_relaxed);
+            s.tempo = tempo_.load(std::memory_order_relaxed);
+            s.atNs = at_.load(std::memory_order_relaxed);
+            std::atomic_thread_fence(std::memory_order_acquire);
+            if (seq_.load(std::memory_order_relaxed) == a)
+                return s;
+        }
+        return {};
+    }
+
+private:
+    std::atomic<unsigned> seq_{0};
+    std::atomic<bool> valid_{false}, playing_{false};
+    std::atomic<double> beat_{0}, tempo_{120};
+    std::atomic<std::uint64_t> at_{0};
+};
 
 // Something the input thread reports to the main thread.
 struct Report {
@@ -195,11 +242,12 @@ public:
         bool reportButtons = false;
         int dpadSettlePressMs = 15, dpadSettleReleaseMs = 15;  // see Engine::setDpadSettle
         midipad::Humanize humanize;
+        std::shared_ptr<HostClock> hostClock;  // the plugin's: ClockMode::Host follows it
     };
     // Called from the input thread, only on rare events (gamepad connected...).
     using Log = std::function<void(const std::string&)>;
 
-    Runtime(std::shared_ptr<MidiOutput> output, std::shared_ptr<const midipad::Preset> preset, Options options,
+    Runtime(std::shared_ptr<midipad::MidiSink> output, std::shared_ptr<const midipad::Preset> preset, Options options,
             Log log);
     ~Runtime();  // turns every note off, then stops the thread
     Runtime(const Runtime&) = delete;
@@ -207,7 +255,7 @@ public:
 
     void setPreset(std::shared_ptr<const midipad::Preset> preset);
     // Notes still on are turned off on the previous output first.
-    void setOutput(std::shared_ptr<MidiOutput> output);
+    void setOutput(std::shared_ptr<midipad::MidiSink> output);
     void setChannel(int channel);
     void allNotesOff();  // Engine::allNotesOff
     void recenterTilt();  // Engine::recenterTilt
@@ -343,8 +391,8 @@ private:
     std::atomic<bool> reportMidi_, reportButtons_;
     std::atomic<int> dpadSettlePress_, dpadSettleRelease_;
     std::atomic<std::uint64_t> humanize_;
-    std::shared_ptr<MidiOutput> output_;  // main thread's view, for stats
-    std::shared_ptr<MidiOutput> retiredOutput_;  // the one before, closed on this thread
+    std::shared_ptr<midipad::MidiSink> output_;  // main thread's view, for stats
+    std::shared_ptr<midipad::MidiSink> retiredOutput_;  // the one before, closed on this thread
 
     midipad::SpscRing<Report, 4096> reports_;
     midipad::SpscRing<SentNote, 2048> notes_;
@@ -356,7 +404,8 @@ private:
 
     std::mutex pendingMutex_;
     std::shared_ptr<const midipad::Preset> pendingPreset_;
-    std::shared_ptr<MidiOutput> pendingOutput_;
+    std::shared_ptr<midipad::MidiSink> pendingOutput_;
+    std::shared_ptr<HostClock> hostClock_;
     std::atomic<bool> hasPending_{false};
     std::mutex sessionMutex_;  // the loops going to and from a session file
     std::optional<std::promise<std::vector<midipad::SessionLoop>>> loopsWanted_;

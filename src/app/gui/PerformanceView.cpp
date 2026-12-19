@@ -2630,6 +2630,8 @@ std::optional<PerformanceView::SessionAction> PerformanceView::drawSession(const
     const float gridH = headH + cellH * kSlots + stopH + px(10);
     auto rowY = [&](int slot) { return origin.y + headH + cellH * static_cast<float>(slot); };
     const bool blink = std::fmod(time_, 0.8) < 0.45;
+    if (!ImGui::GetDragDropPayload())
+        dragOutAsked_ = false;
     if (live.channel != sessionChannelSeen_) {  // the active channel changed: show its eight
         sessionFirst_ = live.channel / kColumns * kColumns;
         sessionChannelSeen_ = live.channel;
@@ -2742,6 +2744,12 @@ std::optional<PerformanceView::SessionAction> PerformanceView::drawSession(const
                 ImGui::SetDragDropPayload("MIDIPAD_CLIP", payload, sizeof payload);
                 ImGui::TextUnformatted(clipLabel(ch, slot).c_str());
                 ImGui::EndDragDropSource();
+                // At the window's edge: on out of it, into another application (a DAW).
+                const ImVec2 mp = ImGui::GetIO().MousePos, size = ImGui::GetIO().DisplaySize;
+                if (!dragOutAsked_ && (mp.x <= 2 || mp.y <= 2 || mp.x >= size.x - 3 || mp.y >= size.y - 3)) {
+                    dragOut_ = std::pair{ch, slot};
+                    dragOutAsked_ = true;
+                }
             }
             // A clip dropped here: moved (swapped with this one), or copied with Ctrl.
             const char* dropHint = nullptr;

@@ -75,9 +75,9 @@ std::string describe(const Report& r) {
 // Sends the engine's MIDI to the current output and reports to the main thread.
 class Runtime::Tap final : public MidiSink, public EngineObserver {
 public:
-    Tap(Runtime& runtime, std::shared_ptr<MidiOutput> output) : runtime_(runtime), output_(std::move(output)) {}
+    Tap(Runtime& runtime, std::shared_ptr<MidiSink> output) : runtime_(runtime), output_(std::move(output)) {}
 
-    void setOutput(std::shared_ptr<MidiOutput> output) { output_ = std::move(output); }
+    void setOutput(std::shared_ptr<MidiSink> output) { output_ = std::move(output); }
 
     void send(const MidiMessage& m) override {
         if (output_)
@@ -108,19 +108,20 @@ public:
 
 private:
     Runtime& runtime_;
-    std::shared_ptr<MidiOutput> output_;
+    std::shared_ptr<MidiSink> output_;
 };
 
 struct Runtime::LinkSession {
     ableton::Link link{120.0};
 };
 
-Runtime::Runtime(std::shared_ptr<MidiOutput> output, std::shared_ptr<const Preset> preset, Options options, Log log)
+Runtime::Runtime(std::shared_ptr<MidiSink> output, std::shared_ptr<const Preset> preset, Options options, Log log)
     : log_(std::move(log)), reportMidi_(options.reportMidi), reportButtons_(options.reportButtons),
       dpadSettlePress_(options.dpadSettlePressMs), dpadSettleRelease_(options.dpadSettleReleaseMs),
       humanize_(pack(options.humanize)),
       output_(output), channel_(options.channel), link_(std::make_unique<LinkSession>()) {
     pendingOutput_ = std::move(output);
+    hostClock_ = options.hostClock;
     thread_ = std::jthread([this, options, preset](std::stop_token stop) { run(stop, options, preset); });
 }
 
@@ -136,7 +137,7 @@ void Runtime::setPreset(std::shared_ptr<const Preset> preset) {
     hasPending_.store(true, std::memory_order_release);
 }
 
-void Runtime::setOutput(std::shared_ptr<MidiOutput> output) {
+void Runtime::setOutput(std::shared_ptr<MidiSink> output) {
     // The output replaced stays held here until the next change: closing it
     // (ALSA, memory) then happens on this thread, not the real-time one.
     retiredOutput_ = std::exchange(output_, output);
@@ -396,7 +397,8 @@ RuntimeStats Runtime::stats() const {
     s.maxWorkUs = static_cast<double>(maxWorkNs_.load()) / 1000.0;
     s.maxLateUs = static_cast<double>(maxLateNs_.load()) / 1000.0;
     s.droppedReports = droppedReports_.load();
-    s.sendErrors = output_ ? output_->sendErrors() : 0;
+    if (const auto* out = dynamic_cast<const MidiOutput*>(output_.get()))
+        s.sendErrors = out->sendErrors();
     return s;
 }
 
@@ -627,7 +629,7 @@ void Runtime::run(std::stop_token stop, Options options, std::shared_ptr<const P
                   : "Real-time priority refused (normal without rtprio rights): normal priority.");
 #endif
 
-    std::shared_ptr<MidiOutput> output;
+    std::shared_ptr<MidiSink> output;
     {
         std::lock_guard lock(pendingMutex_);
         output = std::move(pendingOutput_);
@@ -649,6 +651,7 @@ void Runtime::run(std::stop_token stop, Options options, std::shared_ptr<const P
     });
 
     bool linkPlaying = false, linkPlayingKnown = false;  // the Link session's transport, as last seen
+    bool hostPlaying = false, hostPlayingKnown = false;  // the DAW's, likewise
     double internalBeat = 0;                           // the internal clock's beat, at internalAt
     std::uint64_t internalAt = 0;
     std::int64_t clockPulse = -1;  // MIDI Clock: the last pulse sent (24 a beat); -1: none yet
@@ -661,7 +664,7 @@ void Runtime::run(std::stop_token stop, Options options, std::shared_ptr<const P
 
         if (hasPending_.exchange(false, std::memory_order_acquire)) {
             std::shared_ptr<const Preset> newPreset;
-            std::shared_ptr<MidiOutput> newOutput;
+            std::shared_ptr<MidiSink> newOutput;
             {
                 std::lock_guard lock(pendingMutex_);
                 newPreset = std::move(pendingPreset_);
@@ -876,6 +879,29 @@ void Runtime::run(std::stop_token stop, Options options, std::shared_ptr<const P
             }
             linkPlaying = playing;
             linkPlayingKnown = true;
+        } else if (mode == ClockMode::Host) {
+            // The DAW's: its tempo, and its beat while it plays (from its
+            // last block, on at its tempo since). Stopped, the beat runs on
+            // from there at its tempo, for playing along all the same.
+            const HostClock::State host = hostClock_ ? hostClock_->read() : HostClock::State{};
+            const double tempo = host.valid && host.tempo > 0 ? host.tempo : internalTempo_.load(std::memory_order_relaxed);
+            if (host.valid && host.playing)
+                internalBeat = host.beat + (start > host.atNs ? static_cast<double>(start - host.atNs) * tempo / 60e9 : 0.0);
+            else if (internalAt != 0 && start > internalAt)
+                internalBeat += static_cast<double>(start - internalAt) * tempo / 60e9;
+            engine.setBeatClock({true, tempo, internalBeat});
+            tempo_.store(tempo, std::memory_order_relaxed);
+            beat_.store(internalBeat, std::memory_order_relaxed);
+            // Play and Stop in the DAW: Play and Stop here.
+            if (host.valid && hostPlayingKnown && host.playing != hostPlaying) {
+                if (host.playing)
+                    engine.transportPlay(transportSong_.load(std::memory_order_relaxed), transportOffset_.load(std::memory_order_relaxed));
+                else
+                    engine.transportStop();
+            }
+            hostPlaying = host.playing;
+            hostPlayingKnown = host.valid;
+            linkPlayingKnown = false;
         } else if (mode == ClockMode::Internal) {
             // Arcadance's own clock: its beat runs on at the internal tempo.
             if (tempoWanted > 0)
@@ -909,6 +935,8 @@ void Runtime::run(std::stop_token stop, Options options, std::shared_ptr<const P
             tap.sendClock(MidiMessage::realtime(0xFC));
         if (mode != ClockMode::Internal)
             clockPulse = -1;
+        if (mode != ClockMode::Host)
+            hostPlayingKnown = false;
         clockWasInternal = mode == ClockMode::Internal;
         engine.setDpadSettle(dpadSettlePress_.load(std::memory_order_relaxed),
                              dpadSettleRelease_.load(std::memory_order_relaxed));

@@ -7,8 +7,10 @@
 #include "gui/GuiApp.hpp"
 
 #include "MidiOutput.hpp"
+#include "PluginBridge.hpp"
 #include "Runtime.hpp"
 #include "VirMidi.hpp"
+#include "gui/ExternalDrag.hpp"
 #include "gui/MappingEditor.hpp"
 #include "gui/PerformanceView.hpp"
 
@@ -26,6 +28,7 @@
 #include <SDL3/SDL.h>
 #include <imgui.h>
 #include <imgui_impl_sdl3.h>
+#include <imgui_internal.h>  // ImGui::ClearDragDrop: a clip dragged out of the window
 #include <imgui_impl_sdlrenderer3.h>
 #include <misc/cpp/imgui_stdlib.h>
 
@@ -351,6 +354,7 @@ struct GuiOptions {
     bool demo = false;                             // fake controller state, for screenshots
     std::optional<fs::path> record;  // save `frames` frames as BMPs in this folder, at `fps`, then quit
     int frames = 125, fps = 25;
+    std::shared_ptr<PluginBridge> plugin;  // the CLAP plugin's window: MIDI to the DAW track, the DAW's clock
     bool help = false;
     std::string error;
 };
@@ -628,7 +632,7 @@ private:
     // export folder (Music/Arcadance), which opens: from there, it drags into a DAW.
     // A clip (or the song, channel -1) as a MIDI file in Music/Arcadance. A
     // clip: `beats` long; -1: its full cycle, asked first when longer than its notes.
-    void exportMidi(int channel, int slot, double beats = -1);
+    void exportMidi(int channel, int slot, double beats = -1, bool dragged = false);
     void drawExportDialog();
     std::optional<midipad::ClipCycle> exportCycle_;  // the clip the export dialog is about
     int exportChannel_ = 0, exportSlot_ = 0, exportChoice_ = 0, exportTurns_ = 2;
@@ -836,6 +840,10 @@ private:
     std::vector<std::string> sessionNames() const;
     fs::path sessionPath(const std::string& name) const { return sessionsDir_ / (name + kSessionExtension); }
     void openSession(const std::string& name);
+    void applySession(Session session, std::optional<std::string> name);
+    void pluginFrame();          // the plugin's requests: shown or hidden, its title, its state saved or loaded
+    void hideForHost();          // the plugin's window closed: hidden, the host told
+    bool pluginShown_ = false;
     void newSong();  // an empty session: no clip, chain or section; the preset and tonality stay
     void saveSession();
     bool saveSessionAs(const std::string& name);
@@ -889,6 +897,7 @@ private:
     float pageScale_ = 0;    // how much the page is scaled to fit the window
     SDL_Window* window_ = nullptr;
     SDL_Renderer* renderer_ = nullptr;
+    std::unique_ptr<ExternalDrag> externalDrag_;  // a clip dragged out of the window, into a DAW
     bool quit_ = false;
     int frameCount_ = 0;
     std::uint64_t nextFrameAt_ = 0;  // with a frame rate set in Settings: when the next frame may start
@@ -989,6 +998,8 @@ bool GuiApp::init() {
     // Keep playing when another window (the DAW) has the focus: by default SDL
     // ignores controllers while none of its windows is focused.
     SDL_SetHint(SDL_HINT_JOYSTICK_ALLOW_BACKGROUND_EVENTS, "1");
+    if (options_.plugin)  // in the DAW's process: its signals are its own
+        SDL_SetHint(SDL_HINT_NO_SIGNAL_HANDLERS, "1");
     if (!SDL_Init(SDL_INIT_VIDEO | SDL_INIT_GAMEPAD)) {
         std::cerr << "arcadance: SDL_Init failed: " << SDL_GetError() << '\n';
         return false;
@@ -1031,7 +1042,9 @@ bool GuiApp::init() {
     // which one to use. The virtual port stands in until the user answers.
     refreshPorts();
     std::string error;
-    if (settings_.outputChosen) {
+    if (options_.plugin) {
+        outputLabel_ = "DAW track";
+    } else if (settings_.outputChosen) {
         output_ = openOutput(settings_.output, settings_.existingPortName, error);
         if (output_) {
             log("MIDI output: " + outputLabel_);
@@ -1043,7 +1056,7 @@ bool GuiApp::init() {
         outputDialogReason_ = "Where Arcadance sends its MIDI.";
         openOutputDialog_ = true;
     }
-    if (!output_) {
+    if (!output_ && !options_.plugin) {
         output_ = openOutput(AppSettings::Output::VirtualPort, {}, error);
         if (!output_)
             log("No MIDI output: " + error);
@@ -1053,7 +1066,12 @@ bool GuiApp::init() {
     runtimeOptions.dpadSettlePressMs = settings_.dpadSettlePressMs;
     runtimeOptions.dpadSettleReleaseMs = settings_.dpadSettleReleaseMs;
     runtimeOptions.humanize = settings_.humanize;
-    runtime_ = std::make_unique<Runtime>(output_, std::make_shared<const Preset>(preset_), runtimeOptions,
+    std::shared_ptr<midipad::MidiSink> sink = output_;
+    if (options_.plugin) {
+        sink = options_.plugin->output;
+        runtimeOptions.hostClock = options_.plugin->clock;
+    }
+    runtime_ = std::make_unique<Runtime>(std::move(sink), std::make_shared<const Preset>(preset_), runtimeOptions,
                                          [this](const std::string& line) {
                                              std::lock_guard lock(pendingLogMutex_);
                                              pendingLog_.push_back(line);
@@ -1065,12 +1083,14 @@ bool GuiApp::init() {
     // window, drawn at its size in points: fewer pixels for Arcadance to draw.
     standardResolution_ = settings_.standardResolution;
     if (!SDL_CreateWindowAndRenderer("Arcadance", 1080, 846,
-                                     SDL_WINDOW_RESIZABLE | (standardResolution_ ? 0 : SDL_WINDOW_HIGH_PIXEL_DENSITY),
+                                     SDL_WINDOW_RESIZABLE | (standardResolution_ ? 0 : SDL_WINDOW_HIGH_PIXEL_DENSITY) |
+                                         (options_.plugin ? SDL_WINDOW_HIDDEN : 0),  // the plugin's: until the host shows it
                                      &window_, &renderer_)) {
         std::cerr << "arcadance: cannot open the window: " << SDL_GetError() << '\n';
         return false;
     }
     SDL_SetRenderVSync(renderer_, 1);
+    externalDrag_ = std::make_unique<ExternalDrag>(window_);
     // Where the window's coordinates are pixels while the screen is scaled
     // (X11 at 200 %, say), open it at the page's size in those pixels. Where
     // they already are scaled points (Wayland), the page fits as it is.
@@ -1159,11 +1179,19 @@ bool GuiApp::init() {
 
     log("Presets: " + settings_.presetsDir.string());
     sessionPrintIn_ = 1;  // the session it starts with, empty: taken at the first frame
+    if (options_.plugin)
+        options_.plugin->ready = true;
     return true;
 }
 
 void GuiApp::shutdown() {
+    if (options_.plugin) {  // no state from here on
+        std::lock_guard lock(options_.plugin->stateMutex);
+        options_.plugin->ready = false;
+        options_.plugin->stateDone.notify_all();
+    }
     runtime_.reset();  // turns every note off
+    externalDrag_.reset();  // its Wayland or X11 objects, while the window is there
     if (ImGui::GetCurrentContext()) {
         ImGui_ImplSDLRenderer3_Shutdown();
         ImGui_ImplSDL3_Shutdown();
@@ -1173,7 +1201,11 @@ void GuiApp::shutdown() {
         SDL_DestroyRenderer(renderer_);
     if (window_)
         SDL_DestroyWindow(window_);
-    SDL_Quit();
+    // The plugin leaves SDL as it is: quitting would unload the graphics
+    // drivers it loaded (Mesa), whose thread data the window's thread still
+    // holds, and the DAW would crash as that thread ends.
+    if (!options_.plugin)
+        SDL_Quit();
 }
 
 int GuiApp::run() {
@@ -1201,6 +1233,8 @@ int GuiApp::run() {
                 SDL_PushEvent(&motion);
                 SDL_PushEvent(&e);
             }
+            if (options_.plugin && options_.plugin->quit)
+                break;
             frame();
             const int screenshotFrame = 4 + 4 * static_cast<int>(options_.clicks.size());
             ++frameCount_;
@@ -1262,7 +1296,9 @@ void GuiApp::frame() {
     SDL_Event e;
     while (SDL_PollEvent(&e))
         handleEvent(e);
-    if (SDL_GetWindowFlags(window_) & SDL_WINDOW_MINIMIZED) {
+    if (options_.plugin)
+        pluginFrame();
+    if (SDL_GetWindowFlags(window_) & (SDL_WINDOW_MINIMIZED | SDL_WINDOW_HIDDEN)) {
         SDL_Delay(20);
         update();
         return;
@@ -1304,6 +1340,11 @@ bool GuiApp::saveScreenshot(const fs::path& file) {
 
 void GuiApp::handleEvent(const SDL_Event& e) {
     ImGui_ImplSDL3_ProcessEvent(&e);
+    if (options_.plugin) {  // the plugin's window: closed, hidden; the host ends it
+        if (e.type == SDL_EVENT_WINDOW_CLOSE_REQUESTED && e.window.windowID == SDL_GetWindowID(window_))
+            hideForHost();
+        return;
+    }
     if (e.type == SDL_EVENT_QUIT ||
         (e.type == SDL_EVENT_WINDOW_CLOSE_REQUESTED && e.window.windowID == SDL_GetWindowID(window_)))
         guard([this] { quitAsked(); });
@@ -4509,7 +4550,7 @@ void GuiApp::drawPerformance(const LiveState& live) {
         if (ImGui::MenuItem("About…"))
             openAboutDialog_ = true;
         ImGui::Separator();
-        if (ImGui::MenuItem("Quit", "Ctrl+Q"))
+        if (ImGui::MenuItem(options_.plugin ? "Close" : "Quit", "Ctrl+Q"))
             guard([this] { quitAsked(); });
         ImGui::PopFont();
         ImGui::PopStyleVar();
@@ -4714,7 +4755,8 @@ void GuiApp::drawPerformance(const LiveState& live) {
             const bool hovered = ImGui::IsItemHovered();
             const bool on = live.clock != ClockMode::Free;
             const bool link = on ? live.clock == ClockMode::Link : settings_.lastClock == AppSettings::Clock::Link;
-            const char* label = link ? "LINK" : "CLOCK";
+            const bool host = live.clock == ClockMode::Host;  // the plugin's: the DAW's tempo, not changed here
+            const char* label = host ? "DAW" : link ? "LINK" : "CLOCK";
             dl->AddRectFilled(q, ImVec2(q.x + lw, q.y + lh),
                               on ? (Theme::kGreen & ~IM_COL32_A_MASK) | IM_COL32(0, 0, 0, 40) : hovered ? Theme::kControlBorder : Theme::kControl,
                               px(5));
@@ -4733,7 +4775,7 @@ void GuiApp::drawPerformance(const LiveState& live) {
             const float tx = q.x + px(18) + lsz.x;
             const ImVec2 isz = medium->CalcTextSizeA(px(13), FLT_MAX, 0, info);
             const float tw = medium->CalcTextSizeA(px(13), FLT_MAX, 0, tempo).x;
-            const bool overTempo = on && hovered && io.MousePos.x >= tx - px(4) && io.MousePos.x <= tx + tw + px(4);
+            const bool overTempo = on && !host && hovered && io.MousePos.x >= tx - px(4) && io.MousePos.x <= tx + tw + px(4);
             if (overTempo)
                 dl->AddRectFilled(ImVec2(tx - px(4), q.y + px(5)), ImVec2(tx + tw + px(4), q.y + lh - px(5)), IM_COL32(255, 255, 255, 22), px(3));
             if (!editingTempo_)
@@ -4774,7 +4816,7 @@ void GuiApp::drawPerformance(const LiveState& live) {
                 char text[16];
                 std::snprintf(text, sizeof text, "%.1f", live.tempo);
                 tempoText_ = text;
-            } else if (clicked && !overTempo) {
+            } else if (clicked && !overTempo && !host) {
                 if (settings_.clock != AppSettings::Clock::Free) {
                     settings_.lastClock = settings_.clock;
                     settings_.clock = AppSettings::Clock::Free;
@@ -4785,9 +4827,10 @@ void GuiApp::drawPerformance(const LiveState& live) {
                 persistSettings();
             }
             if (!editingTempo_)
-                ImGui::SetItemTooltip(on ? (link ? "Ableton Link: tempo and beat shared with the session"
-                                                 : "Internal clock: Arcadance's own tempo and beat")
-                                         : "Free: Arcadance keeps no beat");
+                ImGui::SetItemTooltip(host ? "The DAW's tempo, beat and transport"
+                                      : on ? (link ? "Ableton Link: tempo and beat shared with the session"
+                                                   : "Internal clock: Arcadance's own tempo and beat")
+                                           : "Free: Arcadance keeps no beat");
             if (editingTempo_) {  // typing the tempo, over it
                 ImGui::SetCursorScreenPos(ImVec2(tx - px(1), q.y + px(4)));
                 ImGui::SetNextItemWidth(px(78));
@@ -5176,6 +5219,10 @@ void GuiApp::drawPerformance(const LiveState& live) {
     }
     if (const auto heard = performance_.takePreview())  // a note the editor added or picked
         runtime_->previewNote(live.channel, heard->first, heard->second);
+    if (const auto out = performance_.takeDragOut())  // a clip at the window's edge: its full cycle, on out into a DAW
+        exportMidi(out->first, out->second, -1, true);
+    if (externalDrag_)
+        externalDrag_->poll();
     if (auto edit = performance_.takeNoteEdit()) {  // from the note loop's editor (the last frame's)
         // Undoable: the clip as it is, first.
         const char* what = edit->loopLength > 0                                  ? "Loop length"
@@ -5295,6 +5342,8 @@ void GuiApp::drawPerformanceStatus(const LiveState& live, float height) {
     std::string out = virtualPort ? "Virtual port \"" + settings_.virtualPortName + "\"" : shortPortName(outputLabel_);
     if (const auto name = rawMidiName(outputLabel_); !name.empty())
         out += "  (seen as " + name + ")";
+    if (options_.plugin)
+        out = "DAW track";
     const ImVec2 lsz = medium->CalcTextSizeA(px(12), FLT_MAX, 0, "MIDI out:");
     dl->AddText(medium, px(12), ImVec2(p.x + px(6), cy - lsz.y * 0.5f), Theme::kDim, "MIDI out:");
     dl->AddText(medium, px(12), ImVec2(p.x + px(12) + lsz.x, cy - lsz.y * 0.5f), Theme::kLabel, out.c_str());
@@ -5398,7 +5447,8 @@ void GuiApp::drawOptionsOverlay(const LiveState& live) {
             ImGui::Dummy(ImVec2(0, px(6)));
         };
 
-        // MIDI interface: every output, the current one selected.
+        // MIDI interface: every output, the current one selected (the plugin's: its DAW track).
+        if (!options_.plugin) {
         beginCard("##cardmidi", "MIDI INTERFACE", Theme::kBlue);
         {  // the output drop-down
             struct Choice {
@@ -5511,6 +5561,7 @@ void GuiApp::drawOptionsOverlay(const LiveState& live) {
         if (virmidi::supported())
             drawVirMidiSection(false);
         endCard();
+        }
 
         // A row of buttons, one lit: returns the one clicked, or -1.
         auto choice = [&](const char* id, std::initializer_list<const char*> labels, int current) {
@@ -5546,7 +5597,11 @@ void GuiApp::drawOptionsOverlay(const LiveState& live) {
             bool changed = false;
             const float clockRowY = ImGui::GetCursorPosY();
             rowLabel("Clock");
-            const int clock = choice("clock", {"Free", "Internal", "Ableton Link"}, static_cast<int>(settings_.clock));
+            const int clock = options_.plugin ? -1 : choice("clock", {"Free", "Internal", "Ableton Link"}, static_cast<int>(settings_.clock));
+            if (options_.plugin) {
+                ImGui::AlignTextToFramePadding();
+                ImGui::TextUnformatted("The DAW's");
+            }
             if (clock >= 0 && clock != static_cast<int>(settings_.clock)) {
                 settings_.clock = static_cast<AppSettings::Clock>(clock);
                 if (settings_.clock != AppSettings::Clock::Free)
@@ -5558,6 +5613,8 @@ void GuiApp::drawOptionsOverlay(const LiveState& live) {
                 const float nextRowY = ImGui::GetCursorPosY();
                 ImGui::SetCursorPos(ImVec2(px(150) + px(232), clockRowY));
                 ImGui::AlignTextToFramePadding();
+                if (options_.plugin)
+                    ImGui::SetCursorPosX(px(150) + px(110));
                 if (live.clock == ClockMode::Link)
                     ImGui::TextColored(color(Theme::kGreen), "%d %s \xC2\xB7 %.1f BPM", live.linkPeers,
                                        live.linkPeers == 1 ? "peer" : "peers", live.tempo);
@@ -5586,6 +5643,7 @@ void GuiApp::drawOptionsOverlay(const LiveState& live) {
                 settings_.quantize = kGrids[quantize];
                 changed = true;
             }
+            if (!options_.plugin) {  // (the DAW's clock: its own)
             rowLabel("MIDI clock out");
             ImGui::BeginDisabled(settings_.clock != AppSettings::Clock::Internal);
             const int clockOut = choice("clockout", {"Off", "On"}, settings_.midiClockOut ? 1 : 0);
@@ -5599,6 +5657,7 @@ void GuiApp::drawOptionsOverlay(const LiveState& live) {
             if (startStop >= 0 && (startStop == 1) != settings_.startStopSync) {
                 settings_.startStopSync = startStop == 1;
                 changed = true;
+            }
             }
             ImGui::PopFont();
             if (changed) {
@@ -6253,6 +6312,10 @@ void GuiApp::openSession(const std::string& name) {
         showError(std::string("Cannot open the session:\n") + e.what());
         return;
     }
+    applySession(std::move(session), name);
+}
+
+void GuiApp::applySession(Session session, std::optional<std::string> name) {
     // Its preset, as it was: the one of that name if unchanged, otherwise a
     // changed copy to save (or not).
     // Its mapping, as it was: the song's own (the mapping files are left alone).
@@ -6307,7 +6370,7 @@ void GuiApp::openSession(const std::string& name) {
     resetUndo();
     sessionName_ = name;
     sessionPrintIn_ = 10;  // taken once its loops and chains are published
-    log("Session \"" + name + "\" opened.");
+    log("Session \"" + name.value_or("Untitled") + "\" opened.");
 }
 
 void GuiApp::newSong() {
@@ -6339,7 +6402,7 @@ void GuiApp::newSong() {
     log("New song.");
 }
 
-void GuiApp::exportMidi(int channel, int slot, double beats) {
+void GuiApp::exportMidi(int channel, int slot, double beats, bool dragged) {
     auto session = collectSession();
     auto fail = [&](const std::string& why) {
         toast_ = why;
@@ -6367,9 +6430,9 @@ void GuiApp::exportMidi(int channel, int slot, double beats) {
         const std::string& clip = clipNames_[static_cast<std::size_t>(channel)][static_cast<std::size_t>(slot)];
         name = o.title + " - " + (chName.empty() ? "channel " + std::to_string(channel + 1) : chName) + " - " + (clip.empty() ? "clip " + std::to_string(slot + 1) : clip);
         o.title = name;
-        if (beats < 0) {  // its full cycle; asked first when longer than its notes
+        if (beats < 0) {  // its full cycle; asked first when longer than its notes (dragged: no question)
             const midipad::ClipCycle cycle = midipad::clipCycle(*session, o, channel, slot);
-            if (cycle.cycleBeats > cycle.notesBeats + 1e-6) {
+            if (!dragged && cycle.cycleBeats > cycle.notesBeats + 1e-6) {
                 exportCycle_ = cycle;
                 exportChannel_ = channel;
                 exportSlot_ = slot;
@@ -6399,6 +6462,14 @@ void GuiApp::exportMidi(int channel, int slot, double beats) {
         return fail("Not exported: " + file.string() + " cannot be written");
     }
     log("Exported " + file.string());
+    if (dragged) {  // on out of the window, the mouse button still held
+        if (externalDrag_ && externalDrag_->begin(file)) {
+            ImGui::ClearDragDrop();
+            ImGui::GetIO().AddMouseButtonEvent(ImGuiMouseButton_Left, false);  // its release goes to where it is dropped
+            return;
+        }
+        return fail("Not dragged out: the system's drag and drop is not available");
+    }
     toast_ = "Exported: " + file.filename().string();
     toastPlain_ = true;
     toastUntil_ = ImGui::GetTime() + 6.0;
@@ -6485,7 +6556,72 @@ bool GuiApp::saveSessionAs(const std::string& name) {
     return true;
 }
 
+// The plugin: the window shown or hidden as the host asks, under its name;
+// the session handed to the DAW's project, or taken from it.
+void GuiApp::pluginFrame() {
+    PluginBridge& bridge = *options_.plugin;
+    const bool wanted = bridge.visible.load();
+    if (wanted != pluginShown_) {
+        pluginShown_ = wanted;
+        if (wanted) {
+            SDL_ShowWindow(window_);
+            SDL_RaiseWindow(window_);
+        } else {
+            SDL_HideWindow(window_);
+        }
+    }
+    {
+        std::lock_guard lock(bridge.titleMutex);
+        const std::string title = bridge.title.empty() ? "Arcadance" : "Arcadance \xE2\x80\x94 " + bridge.title;
+        if (title != SDL_GetWindowTitle(window_))
+            SDL_SetWindowTitle(window_, title.c_str());
+    }
+    std::optional<std::string> toLoad;
+    bool wantSave = false;
+    {
+        std::lock_guard lock(bridge.stateMutex);
+        toLoad = std::exchange(bridge.stateToLoad, std::nullopt);
+        wantSave = bridge.stateWanted && !bridge.stateSaved;
+    }
+    if (toLoad) {
+        try {
+            const auto json = nlohmann::ordered_json::parse(*toLoad);
+            std::optional<std::string> name;
+            if (json.contains("name") && json["name"].is_string())
+                name = json["name"].get<std::string>();
+            applySession(sessionFromJson(json.at("session")), name);
+        } catch (const std::exception& e) {
+            log(std::string("The DAW's saved session could not be read: ") + e.what());
+        }
+    }
+    if (wantSave) {
+        std::string text;
+        if (const auto session = collectSession()) {
+            nlohmann::ordered_json json;
+            json["arcadance"] = MIDIPAD_VERSION;
+            if (sessionName_)
+                json["name"] = *sessionName_;
+            json["session"] = sessionToJson(*session);
+            text = json.dump();
+        }
+        std::lock_guard lock(bridge.stateMutex);
+        if (!text.empty())
+            bridge.stateSaved = std::move(text);
+        bridge.stateDone.notify_all();
+    }
+}
+
+void GuiApp::hideForHost() {
+    options_.plugin->visible = false;
+    pluginShown_ = false;
+    SDL_HideWindow(window_);
+    if (options_.plugin->closedByUser)
+        options_.plugin->closedByUser();
+}
+
 void GuiApp::quitAsked() {
+    if (options_.plugin)
+        return hideForHost();
     std::optional<Session> now = collectSession();
     if (now && sessionPrintIn_ > 0)  // just opened or started: nothing changed since
         sessionPrint_ = sessionPrint(*now, songOwnsMapping());
@@ -6642,7 +6778,7 @@ void GuiApp::applySync() {
     runtime_->setSync(settings_.snapBeats(), settings_.beatsPerBar, settings_.quantize);
     runtime_->setInternalTempo(settings_.tempo);
     runtime_->setMidiClockOut(settings_.midiClockOut);
-    runtime_->setClock(static_cast<ClockMode>(settings_.clock));  // the same order: Free, Internal, Link
+    runtime_->setClock(options_.plugin ? ClockMode::Host : static_cast<ClockMode>(settings_.clock));  // the same order: Free, Internal, Link
 }
 
 // A tempo for the clock running, to a tenth; the internal one is saved a
@@ -7276,6 +7412,13 @@ void GuiApp::drawOutputDialog() {
 }
 
 }  // namespace
+
+int runPluginGui(std::shared_ptr<PluginBridge> bridge) {
+    GuiOptions options;
+    options.plugin = std::move(bridge);
+    GuiApp app(std::move(options));
+    return app.run();
+}
 
 int runGui(const std::vector<std::string>& args) {
     GuiOptions options = parseGuiArgs(args);
