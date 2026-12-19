@@ -4,6 +4,7 @@
 #include <cmath>
 #include <fstream>
 #include <memory>
+#include <numeric>
 #include <stdexcept>
 
 #include "midipad/Engine.hpp"
@@ -187,16 +188,110 @@ std::vector<std::uint8_t> exportSongMidi(const Session& session, const MidiExpor
     return out;
 }
 
-std::vector<std::uint8_t> exportClipMidi(const Session& session, const MidiExportOptions& options, int channel, int slot) {
+namespace {
+
+// Exact periods: a fraction of beats.
+struct Fraction {
+    long long num = 0, den = 1;
+};
+Fraction reduced(long long num, long long den) {
+    const long long g = std::gcd(num, den);
+    return g > 0 ? Fraction{num / g, den / g} : Fraction{num, den};
+}
+
+// A loop's stretch as a fraction: +n half-steps last (2 + n) / 2 times as long, -n 2 / (2 + n).
+Fraction stretchOf(int stretch) {
+    const long long halves = 2 + std::abs(std::clamp(stretch, Engine::kMinStretch, Engine::kMaxStretch));
+    return stretch >= 0 ? Fraction{halves, 2} : Fraction{2, halves};
+}
+
+}  // namespace
+
+ClipCycle clipCycle(const Session& session, const MidiExportOptions& options, int channel, int slot) {
+    ClipCycle out;
+    const double tempo = options.tempo > 0 ? options.tempo : 120;
+    const int bar = std::max(options.beatsPerBar, 1);
+    const Mapping& m = session.preset.forChannel(channel);
+    std::vector<Fraction> periods;
+    double longest = 0;
+    bool notes = false;
+    for (const SessionLoop& l : session.loops) {
+        if (l.channel != channel || l.clip != slot || l.length < 2)
+            continue;
+        const LoopPlayback playback = m.loops[static_cast<std::size_t>(l.source)].playback;
+        const bool isNotes = l.source == LoopSource::Notes;
+        if (playback == LoopPlayback::Envelope && !isNotes)
+            continue;  // from each note: the notes' period
+        const Fraction stretch = isNotes ? Fraction{1, 1} : stretchOf(l.stretch);
+        ClipCycle::Lane lane{l.source, std::max(l.axis, 0), 0, l.syncBeats <= 0};
+        Fraction period;
+        if (!lane.free) {  // whole beats, in quarters for safety
+            period = reduced(std::max(1LL, std::llround(l.syncBeats * 4)) * stretch.num, 4 * stretch.den);
+        } else {  // its seconds at the export tempo, on sixteenths (a quarter of a beat)
+            const double beats = l.length / static_cast<double>(Engine::kLoopRateHz) * tempo / 60.0 * static_cast<double>(stretch.num) / static_cast<double>(stretch.den);
+            period = reduced(std::max(1LL, std::llround(beats * 4)), 4);
+        }
+        if (playback == LoopPlayback::BackAndForth)
+            period = reduced(period.num * 2, period.den);
+        lane.beats = static_cast<double>(period.num) / static_cast<double>(period.den);
+        periods.push_back(period);
+        out.lanes.push_back(lane);
+        if (isNotes) {
+            notes = true;
+            out.notesBeats = lane.beats;
+            for (const SessionLoop::Note& n : l.notes)
+                out.chanceNotes += n.on && n.chance < 100;
+        } else {
+            longest = std::max(longest, lane.beats);
+        }
+    }
+    if (periods.empty())
+        return out;
+    if (!notes)
+        out.notesBeats = longest;
+    // Their least common multiple, then whole bars; past the cap, the cap.
+    const double cap = static_cast<double>(kMaxCycleBars) * bar;
+    Fraction cycle = periods.front();
+    periods.push_back({bar, 1});
+    for (std::size_t i = 1; i < periods.size() && !out.capped; ++i) {
+        const Fraction& p = periods[i];
+        // lcm(a/b, c/d) = lcm(a·d, c·b) / (b·d)
+        const long long ad = cycle.num * p.den, cb = p.num * cycle.den, bd = cycle.den * p.den;
+        const long long g = std::gcd(ad, cb);
+        if (g == 0 || static_cast<double>(ad / g) * static_cast<double>(cb) / static_cast<double>(bd) > cap) {
+            out.capped = true;
+            break;
+        }
+        cycle = reduced(ad / g * cb, bd);
+    }
+    out.cycleBeats = out.capped ? cap : static_cast<double>(cycle.num) / static_cast<double>(cycle.den);
+    return out;
+}
+
+std::vector<std::uint8_t> exportClipMidi(const Session& session, const MidiExportOptions& options, int channel, int slot, double length) {
     channel = std::clamp(channel, 0, kChannelCount - 1);
     slot = std::clamp(slot, 0, Engine::kClipSlots - 1);
-    const auto player = std::make_unique<Player>(session, options);  // an engine is large: not on the stack
+    Session fitted;
+    const Session* source = &session;
+    if (length > 0) {  // its free loops played as long as their sixteenths, so that the file loops seamlessly
+        fitted = session;
+        const double tempo = options.tempo > 0 ? options.tempo : 120;
+        for (SessionLoop& l : fitted.loops)
+            if (l.channel == channel && l.clip == slot && l.length >= 2 && l.syncBeats <= 0) {
+                const Fraction stretch = l.source == LoopSource::Notes ? Fraction{1, 1} : stretchOf(l.stretch);
+                const double beats = l.length / static_cast<double>(Engine::kLoopRateHz) * tempo / 60.0 * static_cast<double>(stretch.num) / static_cast<double>(stretch.den);
+                l.syncBeats = std::max(0.25, std::round(beats * 4) / 4) * static_cast<double>(stretch.den) / static_cast<double>(stretch.num);
+                l.anchorBeat = 0;
+            }
+        source = &fitted;
+    }
+    const auto player = std::make_unique<Player>(*source, options);  // an engine is large: not on the stack
     Player& p = *player;
     const std::uint64_t from = p.now;
     p.recorder.now = p.now;
     p.engine.transportPlay(-1);
     p.engine.launchClip(channel, slot);
-    double beats = p.engine.clipBeats(channel, slot);
+    double beats = length > 0 ? length : p.engine.clipBeats(channel, slot);
     if (beats > 0) {
         while (p.beat() < beats)
             p.step();

@@ -626,7 +626,14 @@ private:
     void rememberClips(std::vector<std::pair<int, int>> clips, const char* what);
     // A clip (slot of channel), or the whole song (channel -1), written as a MIDI file in the
     // export folder (Music/Arcadance), which opens: from there, it drags into a DAW.
-    void exportMidi(int channel, int slot);
+    // A clip (or the song, channel -1) as a MIDI file in Music/Arcadance. A
+    // clip: `beats` long; -1: its full cycle, asked first when longer than its notes.
+    void exportMidi(int channel, int slot, double beats = -1);
+    void drawExportDialog();
+    std::optional<midipad::ClipCycle> exportCycle_;  // the clip the export dialog is about
+    int exportChannel_ = 0, exportSlot_ = 0, exportChoice_ = 0, exportTurns_ = 2;
+    double exportTempo_ = 120;  // choice: 0 the full cycle, 1 the notes, 2 turns
+    bool openExportDialog_ = false;
     UndoStep currentState(const UndoStep& like);
     void applyState(const UndoStep& state);
     void undoRedo(bool redo);
@@ -6332,7 +6339,7 @@ void GuiApp::newSong() {
     log("New song.");
 }
 
-void GuiApp::exportMidi(int channel, int slot) {
+void GuiApp::exportMidi(int channel, int slot, double beats) {
     auto session = collectSession();
     auto fail = [&](const std::string& why) {
         toast_ = why;
@@ -6360,7 +6367,20 @@ void GuiApp::exportMidi(int channel, int slot) {
         const std::string& clip = clipNames_[static_cast<std::size_t>(channel)][static_cast<std::size_t>(slot)];
         name = o.title + " - " + (chName.empty() ? "channel " + std::to_string(channel + 1) : chName) + " - " + (clip.empty() ? "clip " + std::to_string(slot + 1) : clip);
         o.title = name;
-        bytes = midipad::exportClipMidi(*session, o, channel, slot);
+        if (beats < 0) {  // its full cycle; asked first when longer than its notes
+            const midipad::ClipCycle cycle = midipad::clipCycle(*session, o, channel, slot);
+            if (cycle.cycleBeats > cycle.notesBeats + 1e-6) {
+                exportCycle_ = cycle;
+                exportChannel_ = channel;
+                exportSlot_ = slot;
+                exportTempo_ = o.tempo;
+                exportChoice_ = 0;
+                openExportDialog_ = true;
+                return;
+            }
+            beats = cycle.cycleBeats;
+        }
+        bytes = midipad::exportClipMidi(*session, o, channel, slot, beats);
     }
     if (bytes.empty())
         return fail("Nothing to export");
@@ -6650,6 +6670,109 @@ void GuiApp::drawDialogs() {
     drawColourDialog();
     drawValueAsk();
     drawAboutDialog();
+    drawExportDialog();
+}
+
+// Export as MIDI, a clip whose loops make a cycle longer than its notes: the
+// loops over the cycle, and how long a file: the full cycle (what Arcadance
+// plays, looped by the DAW as it is), the notes, or turns of them.
+void GuiApp::drawExportDialog() {
+    using Theme = PerformanceView::Theme;
+    constexpr const char* kTitle = "Export as MIDI";
+    if (openExportDialog_) {
+        ImGui::OpenPopup(kTitle);
+        openExportDialog_ = false;
+    }
+    if (!exportCycle_ || !beginDialog(kTitle))
+        return;
+    const midipad::ClipCycle& c = *exportCycle_;
+    const int bpb = std::max(settings_.beatsPerBar, 1);
+    auto bars = [&](double beats) {
+        char buf[32];
+        const double b = beats / bpb;
+        if (std::abs(b - std::round(b)) < 1e-6)
+            std::snprintf(buf, sizeof buf, "%d %s", static_cast<int>(std::lround(b)), std::lround(b) == 1 ? "bar" : "bars");
+        else
+            std::snprintf(buf, sizeof buf, "%.2g bars", b);
+        return std::string(buf);
+    };
+    const auto ch = static_cast<std::size_t>(exportChannel_);
+    const std::string& chName = preset_.channelNames[ch];
+    ImGui::TextDisabled("%s  \xC2\xB7  %s", (chName.empty() ? "Channel " + std::to_string(exportChannel_ + 1) : chName).c_str(),
+                        clipName(exportChannel_, exportSlot_).c_str());
+    // The loops over the cycle: each turn a block, the first bright.
+    const float em = ImGui::GetFontSize(), labelW = em * 11, w = em * 30, rowH = em * 1.25f;
+    ImDrawList* dl = ImGui::GetWindowDrawList();
+    const double shown = c.cycleBeats;
+    ImGui::Dummy(ImVec2(labelW + w, em * 0.4f));
+    for (const midipad::ClipCycle::Lane& lane : c.lanes) {
+        static constexpr const char* kSources[] = {"Left stick", "Right stick", "Finger 1", "Finger 2", "Triggers", "Tilt", "D-pad", "Notes"};
+        std::string name = kSources[static_cast<std::size_t>(lane.source)];
+        if (lane.source == midipad::LoopSource::Triggers)
+            name = label(lane.axis == 0 ? midipad::Button::LeftTrigger : midipad::Button::RightTrigger);
+        else if (lane.source == midipad::LoopSource::Dpad)
+            name += lane.axis == 0 ? " left-right" : " down-up";
+        else if (lane.source != midipad::LoopSource::Notes)
+            name += lane.axis == 0 ? " X" : " Y";
+        name += "  \xC2\xB7  " + bars(lane.beats) + (lane.free ? ", free" : "");
+        const ImVec2 p = ImGui::GetCursorScreenPos();
+        dl->AddText(ImVec2(p.x, p.y + em * 0.1f), ImGui::GetColorU32(ImGuiCol_Text), name.c_str());
+        const ImU32 col = lane.source == midipad::LoopSource::Notes ? Theme::kViolet : lane.free ? Theme::kOrange : Theme::kCyan;
+        const float x0 = p.x + labelW;
+        int k = 0;
+        for (double at = 0; at < shown - 1e-6 && k < 400; at += lane.beats, ++k) {
+            const float a = x0 + static_cast<float>(at / shown) * w, b = x0 + static_cast<float>(std::min(at + lane.beats, shown) / shown) * w;
+            dl->AddRectFilled(ImVec2(a + 1, p.y + 2), ImVec2(std::max(b - 1, a + 2), p.y + rowH - 2), k == 0 ? col : (col & 0x00FFFFFF) | 0x70000000, 3);
+        }
+        ImGui::Dummy(ImVec2(labelW + w, rowH));
+    }
+    {  // where they all start again
+        const ImVec2 p = ImGui::GetCursorScreenPos();
+        dl->AddText(ImVec2(p.x + labelW + w - ImGui::CalcTextSize(bars(c.cycleBeats).c_str()).x, p.y), Theme::kOrange, bars(c.cycleBeats).c_str());
+        ImGui::Dummy(ImVec2(labelW + w, em * 1.2f));
+    }
+    ImGui::Separator();
+    ImGui::AlignTextToFramePadding();
+    ImGui::TextUnformatted("Length");
+    ImGui::SameLine();
+    const std::string full = (c.capped ? "64 bars" : "Full cycle  \xC2\xB7  " + bars(c.cycleBeats));
+    ImGui::RadioButton(full.c_str(), &exportChoice_, 0);
+    ImGui::SameLine();
+    ImGui::RadioButton(("The notes  \xC2\xB7  " + bars(c.notesBeats)).c_str(), &exportChoice_, 1);
+    ImGui::SameLine();
+    ImGui::RadioButton("Turns", &exportChoice_, 2);
+    ImGui::SameLine();
+    ImGui::SetNextItemWidth(em * 8.5f);
+    if (ImGui::InputInt("##turns", &exportTurns_))
+        exportChoice_ = 2;
+    exportTurns_ = std::clamp(exportTurns_, 1, std::max(1, static_cast<int>(midipad::kMaxCycleBars * bpb / std::max(c.notesBeats, 1.0))));
+    if (exportChoice_ != 0)
+        ImGui::TextColored(kHintColor, "The curves are cut there: they jump where the DAW loops the clip.");
+    // What the file cannot keep as it is.
+    bool anyFree = false;
+    for (const auto& lane : c.lanes)
+        anyFree = anyFree || lane.free;
+    if (anyFree)
+        ImGui::TextColored(kHintColor, "Loops played free are fitted to the nearest sixteenth at %.1f BPM.", exportTempo_);
+    if (c.chanceNotes > 0)
+        ImGui::TextColored(kHintColor, "%d %s by chance: the file keeps one draw.", c.chanceNotes, c.chanceNotes == 1 ? "note plays" : "notes play");
+    if (c.capped)
+        ImGui::TextColored(kHintColor, "The full cycle is longer than 64 bars: the file stops there.");
+    const int button = dialogButtons({"Cancel", "Export"});
+    if (button == 1) {
+        const double beats = exportChoice_ == 0 ? c.cycleBeats : exportChoice_ == 1 ? c.notesBeats : c.notesBeats * exportTurns_;
+        const int channel = exportChannel_, slot = exportSlot_;
+        ImGui::CloseCurrentPopup();
+        exportCycle_.reset();
+        endDialog();
+        exportMidi(channel, slot, beats);
+        return;
+    }
+    if (button == 0 || ImGui::IsKeyPressed(ImGuiKey_Escape)) {
+        ImGui::CloseCurrentPopup();
+        exportCycle_.reset();
+    }
+    endDialog();
 }
 
 // Renames a channel (kept in the preset) or one of its chains (kept in the session).
