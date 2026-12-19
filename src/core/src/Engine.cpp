@@ -152,8 +152,18 @@ void Engine::tick(std::uint64_t nowNs) {
     if (!loopsPaused_)
         for (int channel = 0; channel < kChannelCount; ++channel) {
             const auto c = static_cast<std::size_t>(channel);
-            if (queued_[c] < 0)
+            if (queued_[c] < 0) {
+                queuedAt_[c] = -1.0;
                 continue;
+            }
+            if (queuedAt_[c] >= 0) {  // on its bar, with the others
+                if (!clock_.on || beatAt(now_) >= queuedAt_[c] - 1e-9) {
+                    const double anchor = clock_.on ? queuedAt_[c] : -1.0;
+                    queuedAt_[c] = -1.0;
+                    switchClip(channel, queued_[c], anchor);
+                }
+                continue;
+            }
             double turns = 0;
             if (!clipPlaying_[c] || !clipTurns(channel, turns) || static_cast<long long>(std::floor(turns)) > turnMark_[c])
                 switchClip(channel, queued_[c]);
@@ -1378,7 +1388,7 @@ void Engine::runLoops() {
         flushPendingStop();
         enterRecordSlot(holdChannel_);  // a new clip: there, the current one stops
         if (loopsPaused_)
-            playLoops();
+            restartTogether();
         const std::size_t index = loopIndex(holdChannel_, track);
         Loop& loop = loops_[index];
         loop.state = LoopStatus::State::Recording;
@@ -2156,7 +2166,7 @@ void Engine::recordNote(int channel, int note, int velocity, std::uint64_t at, s
         waiting_[kNotes] = false;
         flushPendingStop();
         if (loopsPaused_)
-            playLoops();
+            restartTogether();
         silenceLoop(index);
         loop.state = LoopStatus::State::Recording;
         loop.length = 0;
@@ -3031,6 +3041,22 @@ void Engine::pauseLoops() {
     fromLoop_ = false;
 }
 
+// Every clip coming back from its start, together: the synced loops of all
+// of them start on the same beat (on Play, the internal clock's 0, just reset).
+void Engine::restartTogether() {
+    if (clock_.on) {
+        const double anchor = anchorAt(beatAt(now_));
+        for (int channel = 0; channel < kChannelCount; ++channel)
+            if (clipPlaying_[static_cast<std::size_t>(channel)])
+                for (int track = 0; track < kTrackCount; ++track) {
+                    Loop& loop = loops_[loopIndex(channel, track)];
+                    if (loop.state == LoopStatus::State::Playing && loop.syncBeats > 0)
+                        loop.anchorBeat = anchor;
+                }
+    }
+    playLoops();
+}
+
 void Engine::playLoops() {
     loopsPaused_ = false;
     for (int channel = 0; channel < kChannelCount; ++channel) {
@@ -3069,7 +3095,7 @@ bool Engine::transportPlay(int section, double offsetBeats) {
         if ((songResume_ >> ch) & 1u)
             clipPlaying_[static_cast<std::size_t>(ch)] = currentHasLoops(ch);
     songResume_ = 0;
-    playLoops();
+    restartTogether();
     return true;
 }
 
@@ -3196,7 +3222,19 @@ void Engine::queueClip(int channel, int slot) {
         return;
     }
     double turns = 0;
+    queuedAt_[c] = -1.0;
     if (!clipPlaying_[c] || loopsPaused_ || !clipTurns(channel, turns)) {
+        // Nothing playing here: at once, unless other channels play with the
+        // beat clock; then on the next bar, so that it starts with them.
+        bool others = songOn_;
+        for (int ch = 0; ch < kChannelCount; ++ch)
+            others = others || (ch != channel && clipPlaying_[static_cast<std::size_t>(ch)]);
+        if (clock_.on && !loopsPaused_ && others && slot < kClipSlots) {
+            const double bar = std::max(beatsPerBar_, 1);
+            queued_[c] = slot;
+            queuedAt_[c] = std::ceil(beatAt(now_) / bar - 1e-6) * bar;
+            return;
+        }
         switchClip(channel, slot);
         return;
     }
@@ -3363,7 +3401,15 @@ void Engine::restCcs(int channel, int from, int to) {
         }
 }
 
-void Engine::switchClip(int channel, int slot) {
+// Synced loops starting at `beat` start from there, or from the beat just
+// before when it is that close (never from a beat still to come: they would
+// play their end first).
+double Engine::anchorAt(double beat) const {
+    const double whole = std::floor(beat);
+    return beat - whole < 0.1 ? whole : beat;
+}
+
+void Engine::switchClip(int channel, int slot, double anchor) {
     const auto c = static_cast<std::size_t>(channel);
     if (clipPlaying_[c] && slot != currentSlot_[c])  // what its loops leave goes back to rest
         restCcs(channel, currentSlot_[c], slot);
@@ -3389,7 +3435,7 @@ void Engine::switchClip(int channel, int slot) {
         for (int track = 0; track < kTrackCount; ++track) {
             Loop& loop = loops_[loopIndex(channel, track)];
             if (loop.state == LoopStatus::State::Playing && loop.syncBeats > 0)
-                loop.anchorBeat = std::round(beatAt(now_));
+                loop.anchorBeat = anchor >= 0 ? anchor : anchorAt(beatAt(now_));
         }
     startClipLoops(channel);
     clipPlaying_[c] = currentHasLoops(channel);

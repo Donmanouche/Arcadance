@@ -1432,21 +1432,54 @@ void PerformanceView::setLook(Look look) { gLook = static_cast<int>(look); }
 
 PerformanceView::PerformanceView() {
     std::mt19937 random(std::random_device{}());
-    std::array<std::uint8_t, kIdleArtCount> arts{};
-    for (std::size_t i = 0; i < arts.size(); ++i)
-        arts[i] = static_cast<std::uint8_t>(i);
-    // Each channel on its own: the games of its boxes (all different), and the
-    // two boxes of four that play theirs, never the same pair as the channel before.
-    for (std::size_t c = 0; c < idleArt_.size(); ++c) {
-        std::shuffle(arts.begin(), arts.end(), random);
-        std::copy_n(arts.begin(), idleArt_[c].size(), idleArt_[c].begin());
-        std::uint8_t plays = 0;
-        do {
-            std::array<int, 4> boxes{0, 1, 2, 3};
+    // The two games of each channel: the least played so far first (dealt
+    // evenly), none of the channel before (nor, for the last, of the first),
+    // never a pair already dealt. Drawn again in the rare case it gets stuck.
+    constexpr std::size_t kChannels = 16;
+    std::array<std::array<int, 2>, kChannels> games{};
+    for (bool done = false; !done;) {
+        done = true;
+        std::array<int, kIdleArtCount> used{};
+        for (std::size_t c = 0; c < kChannels && done; ++c) {
+            std::array<int, kIdleArtCount> order{};
+            for (int i = 0; i < kIdleArtCount; ++i)
+                order[static_cast<std::size_t>(i)] = i;
+            std::shuffle(order.begin(), order.end(), random);
+            std::stable_sort(order.begin(), order.end(), [&](int x, int y) { return used[static_cast<std::size_t>(x)] < used[static_cast<std::size_t>(y)]; });
+            auto allowed = [&](int g) {
+                if (c > 0 && (games[c - 1][0] == g || games[c - 1][1] == g))
+                    return false;
+                return !(c == kChannels - 1 && (games[0][0] == g || games[0][1] == g));
+            };
+            bool found = false;
+            for (std::size_t i = 0; i < order.size() && !found; ++i)
+                for (std::size_t j = i + 1; j < order.size() && !found; ++j) {
+                    const int g0 = order[i], g1 = order[j];
+                    if (!allowed(g0) || !allowed(g1))
+                        continue;
+                    bool dealt = false;
+                    for (std::size_t k = 0; k < c; ++k)
+                        dealt = dealt || (std::min(games[k][0], games[k][1]) == std::min(g0, g1) && std::max(games[k][0], games[k][1]) == std::max(g0, g1));
+                    if (dealt)
+                        continue;
+                    games[c] = {g0, g1};
+                    ++used[static_cast<std::size_t>(g0)];
+                    ++used[static_cast<std::size_t>(g1)];
+                    found = true;
+                }
+            done = found;
+        }
+    }
+    // The two boxes of five that play them, never the same pair as the channel before.
+    for (std::size_t c = 0; c < kChannels; ++c) {
+        std::array<int, 5> boxes{0, 1, 2, 3, 4};
+        do
             std::shuffle(boxes.begin(), boxes.end(), random);
-            plays = static_cast<std::uint8_t>((1u << boxes[0]) | (1u << boxes[1]));
-        } while (c > 0 && plays == idlePlays_[c - 1]);
-        idlePlays_[c] = plays;
+        while (c > 0 && idlePlays_[c - 1] == ((1u << boxes[0]) | (1u << boxes[1])));
+        idlePlays_[c] = static_cast<std::uint8_t>((1u << boxes[0]) | (1u << boxes[1]));
+        idleArt_[c].fill(0);
+        idleArt_[c][static_cast<std::size_t>(boxes[0])] = static_cast<std::uint8_t>(games[c][0]);
+        idleArt_[c][static_cast<std::size_t>(boxes[1])] = static_cast<std::uint8_t>(games[c][1]);
     }
 }
 
@@ -5554,7 +5587,7 @@ void PerformanceView::drawDpad(const Mapping& m, const LiveState& live, float x,
         sendsCc = sendsCc || t.type == ActionType::ControlChange;
     const LaneLook lanes[2] = {{&loop.lanes[0], Engine::trackOf(kSource, 0), accent_, "LEFT-RIGHT", sendsCc, false, false, kLaneDirections, lb.steps[0]},
                                {&loop.lanes[1], Engine::trackOf(kSource, 1), mix(accent_, T::kText, 0.5f), "DOWN-UP", sendsCc, false, false, kLaneDirections, lb.steps[1]}};
-    drawLoopPanel(dl, x, w, loopY, y + h - px(10), loop.status, lb.playback, lanes, 2, accent_, artFor(live.channel, 2),
+    drawLoopPanel(dl, x, w, loopY, y + h - px(10), loop.status, lb.playback, lanes, 2, accent_, artFor(live.channel, 4),
                   "REC", "##loopdpad", "loop:" + std::to_string(kSource), kSource);
 }
 

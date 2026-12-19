@@ -549,11 +549,13 @@ private:
         bool sounding = true;
     };
     std::deque<RollNote> rollNotes_;
-    // The game of each empty LOOP box (sticks, triggers, touchpad), per
-    // channel, each channel on its own: two boxes of four, drawn at random at
-    // startup (a bit each in idlePlays_), play a game each, two different
-    // games drawn among all of them; the other boxes show their screen still (-1).
-    std::array<std::array<std::uint8_t, 4>, 16> idleArt_{};
+    // The game of each empty LOOP box (0, 1 the sticks, 2 the triggers, 3 the
+    // touchpad or tilt, 4 the D-pad), per channel: two boxes of five, drawn at
+    // random at startup (a bit each in idlePlays_), play a game each; the
+    // other boxes show their screen still (-1). No channel plays the same pair
+    // of games as another, nor a game of the channel before or after it, and
+    // the games are dealt evenly over the channels.
+    std::array<std::array<std::uint8_t, 5>, 16> idleArt_{};
     std::array<std::uint8_t, 16> idlePlays_{};
     int artFor(int channel, int box) const {
         const auto c = static_cast<std::size_t>(std::clamp(channel, 0, 15));

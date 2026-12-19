@@ -802,6 +802,11 @@ private:
     std::array<int, kChannelCount> currentSlot_{}, recordSlot_{};
     std::array<bool, kChannelCount> clipPlaying_{};
     std::array<int, kChannelCount> queued_ = [] { std::array<int, kChannelCount> a{}; a.fill(-1); return a; }();
+    // A clip launched on a channel playing nothing while others play, with the
+    // beat clock: the bar it starts on, from its start (-1: none).
+    std::array<double, kChannelCount> queuedAt_ = [] { std::array<double, kChannelCount> a{}; a.fill(-1.0); return a; }();
+    double anchorAt(double beat) const;
+    void restartTogether();  // playLoops, the synced loops of every clip from the same beat  // where synced loops starting at `beat` take their start
     std::array<long long, kChannelCount> turnMark_{};
     double songLoopFrom_ = -1, songLoopTo_ = -1;
     double songLastBeat_ = -1;  // the song's beat at the last tick (the loop's end crossed)
@@ -866,7 +871,7 @@ private:
     void queueClip(int channel, int slot);  // launchClip, the chain left as it is
     // The current clip's turns so far, from its leading loop (false: none plays).
     bool clipTurns(int channel, double& turns) const;
-    void switchClip(int channel, int slot);  // now
+    void switchClip(int channel, int slot, double anchor = -1.0);  // now; synced loops from `anchor` (-1: anchorAt now)
     void enterRecordSlot(int channel);       // a recording starts: into the record slot
     void startClipLoops(int channel);        // the current clip's loops, from their start
     bool currentHasLoops(int channel) const { return clipHasLoops(channel, currentSlot_[static_cast<std::size_t>(channel)]); }
